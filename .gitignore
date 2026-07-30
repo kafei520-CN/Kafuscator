@@ -1,0 +1,15 @@
+/build/
+/dist/
+/lib/
+/tools/
+*.class
+*.jar
+*.zip
+*.exe
+*.map
+*.map.txt
+
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

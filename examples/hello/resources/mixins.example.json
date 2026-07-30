@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.example.mixin",
+  "refmap": "iris.refmap.json",
+  "plugin": "com.example.mixin.DummyMixinPlugin",
+  "client": [
+    "BareLocalMixin",
+    "BridgeStorageMixin",
+    "DemoMixin",
+    "NoRemapMixin",
+    "sub.NestedMixin",
+    "impl.sodium.PluginFilteredSodiumMixin",
+    "impl.vanilla.PluginFilteredVanillaMixin"
+  ]
+}

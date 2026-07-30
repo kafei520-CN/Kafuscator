@@ -1,0 +1,6 @@
+{
+  "target": "Lcom/example/TargetRenderer;readyUp()V",
+  "method": "Lcom/example/TargetRenderer;renderShadows()V",
+  "descriptor": "(Lcom/example/MixinDependency;)Lcom/example/MixinDependency;",
+  "mixin": "LevelRendererAccessor"
+}

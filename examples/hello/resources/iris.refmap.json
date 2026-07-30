@@ -1,0 +1,29 @@
+{
+  "mappings": {
+    "com/example/mixin/DemoMixin": {
+      "renderShadows": "Lcom/example/TargetRenderer;readyUp()V",
+      "kafuscator$getCounter": "frameCount",
+      "getFrameCount": "frameCount",
+      "kafuscator$callTarget": "invokeOnly"
+    },
+    "com/example/mixin/NoRemapMixin": {
+      "keepOriginalSelectors": "Lcom/example/NoRemapTarget;hook(Lcom/example/NoRemapDependency;)Lcom/example/NoRemapDependency;"
+    }
+  },
+  "data": {
+    "notch": {
+      "com/example/mixin/DemoMixin": {
+        "self": "com/example/mixin/DemoMixin",
+        "readyUp": "readyUp"
+      },
+      "com/example/mixin/NoRemapMixin": {
+        "target": "Lcom/example/NoRemapTarget;hook(Lcom/example/NoRemapDependency;)Lcom/example/NoRemapDependency;"
+      }
+    },
+    "searge": {
+      "com/example/mixin/sub/NestedMixin": {
+        "note": "com/example/mixin/sub/NestedMixin"
+      }
+    }
+  }
+}
