@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.Type;
 
 final class MappingPlan {
     private final Map<String, ClassInfo> classes;
@@ -156,6 +158,58 @@ final class MappingPlan {
         return mapped == null ? name : mapped;
     }
 
+    String mapInvokeDynamicMethodName(
+            String name,
+            String desc,
+            Handle bootstrapMethodHandle,
+            Object... bootstrapMethodArguments) {
+        String lambdaName = mapLambdaMethodName(name, desc, bootstrapMethodHandle, bootstrapMethodArguments);
+        return lambdaName == null ? mapInvokeDynamicMethodName(name, desc) : lambdaName;
+    }
+
+    private String mapLambdaMethodName(
+            String name,
+            String desc,
+            Handle bootstrapMethodHandle,
+            Object[] bootstrapMethodArguments) {
+        if (!isLambdaMetafactory(bootstrapMethodHandle)
+                || bootstrapMethodArguments.length == 0
+                || !(bootstrapMethodArguments[0] instanceof Type samMethodType)
+                || samMethodType.getSort() != Type.METHOD) {
+            return null;
+        }
+
+        String owner = invokedynamicReturnInterface(desc);
+        ClassInfo info = owner == null ? null : classes.get(owner);
+        if (info == null || !info.isInterface()) {
+            return null;
+        }
+
+        String samDescriptor = samMethodType.getDescriptor();
+        Set<String> mappedNames = new LinkedHashSet<>();
+        boolean matched = false;
+        for (ClassInfo iface : interfacesOf(info)) {
+            for (MemberInfo method : iface.methods.values()) {
+                if (!method.name().equals(name)
+                        || !method.desc().equals(samDescriptor)
+                        || !isAbstractInterfaceMethod(method)) {
+                    continue;
+                }
+                matched = true;
+                mappedNames.add(mapMethodName(iface.name, method.name(), method.desc()));
+            }
+        }
+
+        return uniqueChangedName(mappedNames, name, matched);
+    }
+
+    private static boolean isLambdaMetafactory(Handle bootstrapMethodHandle) {
+        return bootstrapMethodHandle != null
+                && bootstrapMethodHandle.getOwner().equals("java/lang/invoke/LambdaMetafactory")
+                && (bootstrapMethodHandle.getName().equals("metafactory")
+                || bootstrapMethodHandle.getName().equals("altMetafactory"));
+    }
+
     String mapMixinMethodName(List<String> owners, String name, String desc) {
         if (isConstructorName(name)) {
             return null;
@@ -228,6 +282,23 @@ final class MappingPlan {
             Path path,
             ObfuscatorConfig config,
             Map<Path, String> runtimeStringClasses) throws IOException {
+        write(path, config, runtimeStringClasses, null);
+    }
+
+    void write(
+            Path path,
+            ObfuscatorConfig config,
+            Map<Path, String> runtimeStringClasses,
+            TransformAudit audit) throws IOException {
+        write(path, config, runtimeStringClasses, audit, null);
+    }
+
+    void write(
+            Path path,
+            ObfuscatorConfig config,
+            Map<Path, String> runtimeStringClasses,
+            TransformAudit audit,
+            ContractValidationReport contractReport) throws IOException {
         Path parent = path.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
@@ -244,6 +315,10 @@ final class MappingPlan {
                 out.write("# auxiliaryInput: " + auxiliaryInput);
                 out.newLine();
             }
+            for (Path compatibilityInput : config.compatibilityInputJars()) {
+                out.write("# compatibilityInput: " + compatibilityInput);
+                out.newLine();
+            }
             out.write("# output: " + config.outputJar());
             out.newLine();
             for (Path auxiliaryInput : config.auxiliaryInputJars()) {
@@ -253,6 +328,10 @@ final class MappingPlan {
             out.write("# seed: " + config.seed());
             out.newLine();
             out.write("# nameMode: " + config.nameMode());
+            out.newLine();
+            out.write("# profile: " + config.profile().cliName());
+            out.newLine();
+            out.write("# contractVerification: " + config.contractVerification().cliName());
             out.newLine();
             out.write("# conservativeMixinRules: " + config.conservativeMixinRules());
             out.newLine();
@@ -329,6 +408,14 @@ final class MappingPlan {
                 MemberKey key = entry.getKey();
                 out.write(key.owner() + "." + key.name() + key.desc() + " -> " + entry.getValue());
                 out.newLine();
+            }
+            out.newLine();
+
+            if (audit != null) {
+                audit.write(out);
+            }
+            if (contractReport != null) {
+                contractReport.write(out);
             }
         }
     }

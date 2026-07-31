@@ -3,6 +3,7 @@ package dev.mckafei.obf;
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.FieldVisitor;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.RecordComponentVisitor;
@@ -11,8 +12,11 @@ import org.objectweb.asm.commons.ClassRemapper;
 import org.objectweb.asm.commons.MethodRemapper;
 
 final class AnnotationKeepingClassRemapper extends ClassRemapper {
-    AnnotationKeepingClassRemapper(ClassVisitor visitor, PlanRemapper remapper) {
-        super(Opcodes.ASM9, visitor, remapper);
+    private final PlanRemapper planRemapper;
+
+    AnnotationKeepingClassRemapper(ClassVisitor visitor, PlanRemapper planRemapper) {
+        super(Opcodes.ASM9, visitor, planRemapper);
+        this.planRemapper = planRemapper;
     }
 
     @Override
@@ -43,6 +47,27 @@ final class AnnotationKeepingClassRemapper extends ClassRemapper {
     @Override
     protected MethodVisitor createMethodRemapper(MethodVisitor methodVisitor) {
         return new MethodRemapper(api, methodVisitor, remapper) {
+            @Override
+            public void visitInvokeDynamicInsn(
+                    String name,
+                    String descriptor,
+                    Handle bootstrapMethodHandle,
+                    Object... bootstrapMethodArguments) {
+                Object[] mappedArguments = new Object[bootstrapMethodArguments.length];
+                for (int i = 0; i < bootstrapMethodArguments.length; i++) {
+                    mappedArguments[i] = remapper.mapValue(bootstrapMethodArguments[i]);
+                }
+                methodVisitor.visitInvokeDynamicInsn(
+                        planRemapper.mapInvokeDynamicMethodName(
+                                name,
+                                descriptor,
+                                bootstrapMethodHandle,
+                                bootstrapMethodArguments),
+                        remapper.mapMethodDesc(descriptor),
+                        (Handle) remapper.mapValue(bootstrapMethodHandle),
+                        mappedArguments);
+            }
+
             @Override
             public AnnotationVisitor visitAnnotationDefault() {
                 return methodVisitor.visitAnnotationDefault();

@@ -46,9 +46,13 @@ final class ClassInfo {
     final List<String> reflectiveClassReferences = new ArrayList<>();
     final List<String> classReferences = new ArrayList<>();
     final List<String> callerPackageGuardPrefixes = new ArrayList<>();
+    final List<String> methodsWithTryCatch = new ArrayList<>();
+    final List<String> methodsWithComplexTryCatch = new ArrayList<>();
+    final List<LambdaCallSite> lambdaCallSites = new ArrayList<>();
     boolean externalServiceProvider;
     boolean externalServiceReachable;
     boolean externalDependencyAncestor;
+    boolean nestedJarClass;
     boolean kotlinMetadata;
     boolean usesReflection;
     boolean mixinUsesLocalSugar;
@@ -84,10 +88,16 @@ final class ClassInfo {
                     info.addClassReference(exception);
                 }
             }
-            for (TryCatchBlockNode block : method.tryCatchBlocks) {
-                if (block.type != null && !info.catchTypes.contains(block.type)) {
-                    info.catchTypes.add(block.type);
-                    info.addClassReference(block.type);
+            if (method.tryCatchBlocks != null && !method.tryCatchBlocks.isEmpty()) {
+                addUnique(info.methodsWithTryCatch, method.name + "\u0000" + method.desc);
+                if (hasComplexTryCatch(method.tryCatchBlocks)) {
+                    addUnique(info.methodsWithComplexTryCatch, method.name + "\u0000" + method.desc);
+                }
+                for (TryCatchBlockNode block : method.tryCatchBlocks) {
+                    if (block.type != null && !info.catchTypes.contains(block.type)) {
+                        info.catchTypes.add(block.type);
+                        info.addClassReference(block.type);
+                    }
                 }
             }
             info.readMixinSelectorStrings(method.visibleAnnotations);
@@ -175,9 +185,21 @@ final class ClassInfo {
         for (String prefix : other.callerPackageGuardPrefixes) {
             addUnique(callerPackageGuardPrefixes, prefix);
         }
+        for (String key : other.methodsWithTryCatch) {
+            addUnique(methodsWithTryCatch, key);
+        }
+        for (String key : other.methodsWithComplexTryCatch) {
+            addUnique(methodsWithComplexTryCatch, key);
+        }
+        for (LambdaCallSite callSite : other.lambdaCallSites) {
+            if (!lambdaCallSites.contains(callSite)) {
+                lambdaCallSites.add(callSite);
+            }
+        }
         externalServiceProvider |= other.externalServiceProvider;
         externalServiceReachable |= other.externalServiceReachable;
         externalDependencyAncestor |= other.externalDependencyAncestor;
+        nestedJarClass |= other.nestedJarClass;
         kotlinMetadata |= other.kotlinMetadata;
         usesReflection |= other.usesReflection;
         mixinUsesLocalSugar |= other.mixinUsesLocalSugar;
@@ -235,6 +257,21 @@ final class ClassInfo {
                         addHandleReferences(handle);
                     } else if (argument instanceof Type type) {
                         addTypeReference(type);
+                    }
+                }
+                if (isLambdaMetafactory(dynamicInsn.bsm)
+                        && dynamicInsn.bsmArgs.length > 0
+                        && dynamicInsn.bsmArgs[0] instanceof Type type
+                        && type.getSort() == Type.METHOD) {
+                    LambdaCallSite callSite = new LambdaCallSite(
+                            method.name,
+                            method.desc,
+                            dynamicInsn.name,
+                            dynamicInsn.desc,
+                            dynamicInsn.bsm,
+                            List.of(dynamicInsn.bsmArgs));
+                    if (!lambdaCallSites.contains(callSite)) {
+                        lambdaCallSites.add(callSite);
                     }
                 }
             } else if (insn instanceof MultiANewArrayInsnNode arrayInsn) {
@@ -330,6 +367,13 @@ final class ClassInfo {
                 || method.name.equals("getConstructor")
                 || method.name.equals("getDeclaredConstructor")))
                 || ("java/lang/ClassLoader".equals(method.owner) && method.name.equals("loadClass")));
+    }
+
+    private static boolean isLambdaMetafactory(Handle bootstrapMethod) {
+        return bootstrapMethod != null
+                && bootstrapMethod.getOwner().equals("java/lang/invoke/LambdaMetafactory")
+                && (bootstrapMethod.getName().equals("metafactory")
+                || bootstrapMethod.getName().equals("altMetafactory"));
     }
 
     private static String normalizeReflectiveClassName(String value) {
@@ -622,6 +666,33 @@ final class ClassInfo {
         return bridgeTargetMethods.contains(name + "\u0000" + desc);
     }
 
+    boolean hasTryCatchMethod(String name, String desc) {
+        return methodsWithTryCatch.contains(name + "\u0000" + desc);
+    }
+
+    boolean hasComplexTryCatchMethod(String name, String desc) {
+        return methodsWithComplexTryCatch.contains(name + "\u0000" + desc);
+    }
+
+    private static boolean hasComplexTryCatch(List<TryCatchBlockNode> blocks) {
+        List<String> catchTypes = new ArrayList<>();
+        List<LabelKey> handlers = new ArrayList<>();
+        for (TryCatchBlockNode block : blocks) {
+            if (block.type == null) {
+                return true;
+            }
+            addUnique(catchTypes, block.type);
+            addUniqueLabel(handlers, new LabelKey(block.handler));
+        }
+        return catchTypes.size() > 1 || handlers.size() > 1;
+    }
+
+    private static void addUniqueLabel(List<LabelKey> values, LabelKey value) {
+        if (!values.contains(value)) {
+            values.add(value);
+        }
+    }
+
     private static boolean hasRemapFalse(List<Object> values) {
         for (int i = 0; i + 1 < values.size(); i += 2) {
             if ("remap".equals(values.get(i)) && Boolean.FALSE.equals(values.get(i + 1))) {
@@ -635,5 +706,8 @@ final class ClassInfo {
         if (!values.contains(value)) {
             values.add(value);
         }
+    }
+
+    private record LabelKey(Object label) {
     }
 }

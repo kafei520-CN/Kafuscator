@@ -4,22 +4,22 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Random;
 import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
-import org.objectweb.asm.commons.LocalVariablesSorter;
 
 final class StringEncryptingClassVisitor extends ClassVisitor {
     private final Random random;
+    private final String owner;
+    private final MethodTransformPlan transformPlan;
+    private final TransformAudit audit;
     private final List<String> runtimeClasses;
     private final List<String> runtimeStringMethods;
     private final String runtimeIntMethod;
     private final String runtimeBootstrapMethod;
     private final NameTextRemapper textRemapper;
     private final boolean preserveConstructors;
-    private final boolean injectOpaqueBranches;
+    private final boolean allowOpaqueBranches;
     private int encryptedStrings;
     private int obfuscatedIntegers;
     private int opaqueBranches;
@@ -27,6 +27,9 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
     StringEncryptingClassVisitor(
             int api,
             ClassVisitor delegate,
+            String owner,
+            MethodTransformPlan transformPlan,
+            TransformAudit audit,
             Random random,
             List<String> runtimeClasses,
             List<String> runtimeStringMethods,
@@ -34,8 +37,11 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
             String runtimeBootstrapMethod,
             NameTextRemapper textRemapper,
             boolean preserveConstructors,
-            boolean injectOpaqueBranches) {
+            boolean allowOpaqueBranches) {
         super(api, delegate);
+        this.owner = owner;
+        this.transformPlan = transformPlan;
+        this.audit = audit;
         this.random = random;
         this.runtimeClasses = List.copyOf(runtimeClasses);
         this.runtimeStringMethods = List.copyOf(runtimeStringMethods);
@@ -43,7 +49,7 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
         this.runtimeBootstrapMethod = runtimeBootstrapMethod;
         this.textRemapper = textRemapper;
         this.preserveConstructors = preserveConstructors;
-        this.injectOpaqueBranches = injectOpaqueBranches;
+        this.allowOpaqueBranches = allowOpaqueBranches;
     }
 
     int encryptedStrings() {
@@ -75,15 +81,35 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
         if ((access & Opcodes.ACC_BRIDGE) != 0) {
             return mv;
         }
-        return new EncryptingMethodVisitor(api, access, name, descriptor, mv);
+        MethodTransformDecision decision = transformPlan.decision(owner, name, descriptor);
+        if (decision == null
+                || (!decision.encryptConstants()
+                && !decision.injectOpaqueBranch()
+                && decision.risk() == RiskLevel.RED)) {
+            return mv;
+        }
+        return new EncryptingMethodVisitor(api, access, name, descriptor, mv, decision);
     }
 
-    private final class EncryptingMethodVisitor extends LocalVariablesSorter {
+    private final class EncryptingMethodVisitor extends MethodVisitor {
+        private final String name;
+        private final String descriptor;
+        private final MethodTransformDecision decision;
         private final boolean canInjectOpaqueBranch;
 
-        EncryptingMethodVisitor(int api, int access, String name, String descriptor, MethodVisitor delegate) {
-            super(api, access, descriptor, delegate);
-            this.canInjectOpaqueBranch = injectOpaqueBranches
+        EncryptingMethodVisitor(
+                int api,
+                int access,
+                String name,
+                String descriptor,
+                MethodVisitor delegate,
+                MethodTransformDecision decision) {
+            super(api, delegate);
+            this.name = name;
+            this.descriptor = descriptor;
+            this.decision = decision;
+            this.canInjectOpaqueBranch = decision.injectOpaqueBranch()
+                    && allowOpaqueBranches
                     && (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0
                     && !name.equals("<init>");
         }
@@ -109,7 +135,11 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
                 default -> null;
             };
             if (value != null) {
-                emitObfuscatedInt(value);
+                if (decision.encryptConstants()) {
+                    emitObfuscatedInt(value);
+                } else {
+                    super.visitInsn(opcode);
+                }
                 return;
             }
             super.visitInsn(opcode);
@@ -117,7 +147,7 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
 
         @Override
         public void visitIntInsn(int opcode, int operand) {
-            if (opcode == Opcodes.BIPUSH || opcode == Opcodes.SIPUSH) {
+            if (decision.encryptConstants() && (opcode == Opcodes.BIPUSH || opcode == Opcodes.SIPUSH)) {
                 emitObfuscatedInt(operand);
                 return;
             }
@@ -141,24 +171,23 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
 
         @Override
         public void visitLdcInsn(Object value) {
-            if (value instanceof String text && !text.isEmpty()) {
-                emitDecryptedString(remapText(text));
-                return;
+            if (value instanceof String text) {
+                String remapped = remapText(text);
+                if (decision.encryptConstants() && !text.isEmpty()) {
+                    if (emitDecryptedString(remapped)) {
+                        return;
+                    }
+                }
+                if (!remapped.equals(text)) {
+                    super.visitLdcInsn(remapped);
+                    return;
+                }
             }
-            if (value instanceof Integer number) {
+            if (decision.encryptConstants() && value instanceof Integer number) {
                 emitObfuscatedInt(number);
                 return;
             }
             super.visitLdcInsn(value);
-        }
-
-        @Override
-        public void visitInvokeDynamicInsn(String name, String descriptor, Handle bootstrapMethodHandle, Object... bootstrapMethodArguments) {
-            if (injectOpaqueBranches && isStringConcatWithConstants(bootstrapMethodHandle, bootstrapMethodArguments)) {
-                rewriteStringConcat(descriptor, (String) bootstrapMethodArguments[0], bootstrapMethodArguments);
-                return;
-            }
-            super.visitInvokeDynamicInsn(name, descriptor, bootstrapMethodHandle, bootstrapMethodArguments);
         }
 
         @Override
@@ -186,99 +215,14 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
             super.visitMaxs(maxStack, maxLocals);
         }
 
-        private void rewriteStringConcat(String descriptor, String recipe, Object[] bootstrapArguments) {
-            Type[] argumentTypes = Type.getArgumentTypes(descriptor);
-            int[] locals = new int[argumentTypes.length];
-            for (int i = argumentTypes.length - 1; i >= 0; i--) {
-                locals[i] = newLocal(argumentTypes[i]);
-                mv.visitVarInsn(argumentTypes[i].getOpcode(Opcodes.ISTORE), locals[i]);
-            }
-
-            super.visitTypeInsn(Opcodes.NEW, "java/lang/StringBuilder");
-            super.visitInsn(Opcodes.DUP);
-            super.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/StringBuilder", "<init>", "()V", false);
-
-            int dynamicIndex = 0;
-            int constantIndex = 1;
-            StringBuilder literal = new StringBuilder();
-            for (int i = 0; i < recipe.length(); i++) {
-                char c = recipe.charAt(i);
-                if (c == '\u0001') {
-                    appendLiteral(literal);
-                    appendLocal(argumentTypes[dynamicIndex], locals[dynamicIndex]);
-                    dynamicIndex++;
-                } else if (c == '\u0002') {
-                    appendLiteral(literal);
-                    appendConstant(bootstrapArguments[constantIndex]);
-                    constantIndex++;
-                } else {
-                    literal.append(c);
-                }
-            }
-            appendLiteral(literal);
-            super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", false);
-        }
-
-        private void appendLiteral(StringBuilder literal) {
-            if (literal.length() == 0) {
-                return;
-            }
-            emitDecryptedString(remapText(literal.toString()));
-            super.visitMethodInsn(
-                    Opcodes.INVOKEVIRTUAL,
-                    "java/lang/StringBuilder",
-                    "append",
-                    "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
-                    false);
-            literal.setLength(0);
-        }
-
-        private void appendLocal(Type type, int local) {
-            mv.visitVarInsn(type.getOpcode(Opcodes.ILOAD), local);
-            super.visitMethodInsn(
-                    Opcodes.INVOKEVIRTUAL,
-                    "java/lang/StringBuilder",
-                    "append",
-                    appendDescriptor(type),
-                    false);
-        }
-
-        private void appendConstant(Object value) {
-            if (value instanceof String text) {
-                emitDecryptedString(remapText(text));
-                super.visitMethodInsn(
-                        Opcodes.INVOKEVIRTUAL,
-                        "java/lang/StringBuilder",
-                        "append",
-                        "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
-                        false);
-                return;
-            }
-            if (value instanceof Integer number) {
-                emitObfuscatedInt(number);
-                super.visitMethodInsn(
-                        Opcodes.INVOKEVIRTUAL,
-                        "java/lang/StringBuilder",
-                        "append",
-                        "(I)Ljava/lang/StringBuilder;",
-                        false);
-                return;
-            }
-
-            super.visitLdcInsn(value);
-            super.visitMethodInsn(
-                    Opcodes.INVOKEVIRTUAL,
-                    "java/lang/StringBuilder",
-                    "append",
-                    appendDescriptor(value),
-                    false);
-        }
-
-        private void emitDecryptedString(String text) {
+        private boolean emitDecryptedString(String text) {
             int key = random.nextInt();
             int salt = random.nextInt();
             int variant = random.nextInt(runtimeStringMethods.size());
             String encrypted = encrypt(text, key, salt, variant);
+            if (!fitsModifiedUtf8Constant(encrypted)) {
+                return false;
+            }
             super.visitLdcInsn(encrypted);
             emitObfuscatedInt(key);
             emitObfuscatedInt(salt);
@@ -288,6 +232,8 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
                     bootstrapHandle(runtimeClasses.get(variant)),
                     runtimeStringMethods.get(variant));
             encryptedStrings++;
+            audit.markString(owner, name, descriptor);
+            return true;
         }
 
         private String remapText(String text) {
@@ -306,6 +252,7 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
                     bootstrapHandle(runtimeClass),
                     runtimeIntMethod);
             obfuscatedIntegers++;
+            audit.markInteger(owner, name, descriptor);
         }
 
         private void emitOpaqueBranch() {
@@ -318,6 +265,7 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
             super.visitInsn(Opcodes.ATHROW);
             super.visitLabel(ok);
             opaqueBranches++;
+            audit.markOpaque(owner, name, descriptor);
         }
 
         private void emitRawInt(int value) {
@@ -350,40 +298,6 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
                     false);
         }
 
-        private static boolean isStringConcatWithConstants(Handle bootstrapMethodHandle, Object[] bootstrapArguments) {
-            return bootstrapMethodHandle.getOwner().equals("java/lang/invoke/StringConcatFactory")
-                    && bootstrapMethodHandle.getName().equals("makeConcatWithConstants")
-                    && bootstrapArguments.length > 0
-                    && bootstrapArguments[0] instanceof String;
-        }
-
-        private static String appendDescriptor(Type type) {
-            return switch (type.getSort()) {
-                case Type.BOOLEAN -> "(Z)Ljava/lang/StringBuilder;";
-                case Type.CHAR -> "(C)Ljava/lang/StringBuilder;";
-                case Type.FLOAT -> "(F)Ljava/lang/StringBuilder;";
-                case Type.LONG -> "(J)Ljava/lang/StringBuilder;";
-                case Type.DOUBLE -> "(D)Ljava/lang/StringBuilder;";
-                case Type.ARRAY, Type.OBJECT -> "(Ljava/lang/Object;)Ljava/lang/StringBuilder;";
-                default -> "(I)Ljava/lang/StringBuilder;";
-            };
-        }
-
-        private static String appendDescriptor(Object value) {
-            if (value instanceof Long) {
-                return "(J)Ljava/lang/StringBuilder;";
-            }
-            if (value instanceof Float) {
-                return "(F)Ljava/lang/StringBuilder;";
-            }
-            if (value instanceof Double) {
-                return "(D)Ljava/lang/StringBuilder;";
-            }
-            if (value instanceof Integer) {
-                return "(I)Ljava/lang/StringBuilder;";
-            }
-            return "(Ljava/lang/Object;)Ljava/lang/StringBuilder;";
-        }
     }
 
     private static String encrypt(String text, int key, int salt, int variant) {
@@ -395,6 +309,18 @@ final class StringEncryptingClassVisitor extends ClassVisitor {
             data[i] = (byte) (encrypted ^ transportMask(salt, i, variant));
         }
         return encodeBytes(data);
+    }
+
+    private static boolean fitsModifiedUtf8Constant(String text) {
+        int bytes = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            bytes += c >= 1 && c <= 0x7f ? 1 : c <= 0x7ff ? 2 : 3;
+            if (bytes > 65_535) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static int transportMask(int salt, int index, int variant) {

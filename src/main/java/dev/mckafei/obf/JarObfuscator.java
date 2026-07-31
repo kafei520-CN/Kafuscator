@@ -42,10 +42,6 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.RecordComponentVisitor;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.TypePath;
-import org.objectweb.asm.tree.AbstractInsnNode;
-import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.LabelNode;
-import org.objectweb.asm.tree.MethodNode;
 
 final class JarObfuscator {
     private static final String MANIFEST = "META-INF/MANIFEST.MF";
@@ -62,10 +58,12 @@ final class JarObfuscator {
 
     ObfuscationResult run() throws IOException {
         List<JarWorkItem> workItems = readWorkItems();
+        List<ReadJar> compatibilityJars = readCompatibilityJars();
         ObfuscatorConfig prefixConfig = withAutomaticAuxiliaryPackagePrefixes(workItems);
         Map<String, ClassInfo> allClasses = mergeClasses(workItems);
         List<JarEntryData> allEntries = mergeEntries(workItems);
-        List<ClassInfo> mixinAnalysisClasses = mergeMixinAnalysisClasses(workItems);
+        List<ClassInfo> mixinAnalysisClasses = mergeMixinAnalysisClasses(workItems, compatibilityJars);
+        List<ServiceContract> serviceContracts = findServiceContracts(allEntries);
         List<ClassInfo> nestedDependencyClasses = mergeNestedDependencyClasses(workItems);
         markNestedDependencyAncestors(allClasses, nestedDependencyClasses);
         markExternalServiceProviders(allEntries, allClasses);
@@ -81,9 +79,24 @@ final class JarObfuscator {
                         prefixConfig.conservativeMixinRules(),
                         noTouchPatterns,
                         mixinCodePatterns));
+        effectiveConfig = withImplicitKeepPatterns(
+                effectiveConfig,
+                findCompatibilityReferenceKeepPatterns(compatibilityJars, allClasses));
         effectiveConfig = withImplicitMixinPackagePrefixRules(effectiveConfig, allEntries);
         effectiveConfig = withImplicitCallerPackageGuardPrefixRules(effectiveConfig, allClasses);
-        MappingPlan plan = MappingBuilder.build(allClasses, effectiveConfig);
+        ProtectionSet protections = new ProtectionSet();
+        ContractValidationReport contractReport = new ContractValidationReport(effectiveConfig.contractVerification());
+        LinkageContractAnalyzer contractAnalyzer = new LinkageContractAnalyzer(
+                allClasses,
+                mixinAnalysisClasses,
+                serviceContracts);
+        MappingPlan plan = buildVerifiedMapping(effectiveConfig, protections, contractAnalyzer, contractReport, allClasses);
+        TransformRiskModel riskModel = new TransformRiskModel(
+                allClasses,
+                mixinAnalysisClasses,
+                effectiveConfig,
+                protections);
+        TransformAudit audit = new TransformAudit();
         Map<Path, String> runtimeStringClasses = runtimeStringClasses(workItems, plan, effectiveConfig);
         NameTextRemapper textRemapper = new NameTextRemapper(plan.classMap());
         GlobMatcher mixinNoTouchMatcher = effectiveConfig.conservativeMixinRules()
@@ -101,37 +114,66 @@ final class JarObfuscator {
             String runtimeStringClass = runtimeStringClasses.getOrDefault(workItem.inputJar(), plan.runtimeStringClass());
             List<String> runtimeStringHelperClasses = runtimeStringHelperClasses(runtimeStringClass, plan.runtimeStringMethods());
             Map<String, TransformResult> transformedClasses = new HashMap<>();
+            Map<String, NestedTransformResult> transformedNestedJars = new HashMap<>();
             for (JarEntryData entry : workItem.jar().entries()) {
-                if (!isClassEntry(entry.name())) {
-                    continue;
+                if (isClassEntry(entry.name())) {
+                    TransformResult transformed = transformClass(
+                            entry.bytes(),
+                            remapper,
+                            plan,
+                            allClasses,
+                            stringRandom,
+                            flattenRandom,
+                            textRemapper,
+                            runtimeStringHelperClasses,
+                            mixinNoTouchMatcher,
+                            localVariableDebugKeepClasses,
+                            riskModel,
+                            audit);
+                    transformedClasses.put(entry.name(), transformed);
+                    encryptedStrings += transformed.encryptedStrings();
+                    obfuscatedIntegers += transformed.obfuscatedIntegers();
+                    opaqueBranches += transformed.opaqueBranches();
+                } else if (isJarEntry(entry.name())) {
+                    NestedTransformResult transformed = transformNestedJar(
+                            entry.bytes(),
+                            remapper,
+                            plan,
+                            allClasses,
+                            stringRandom,
+                            flattenRandom,
+                            textRemapper,
+                            runtimeStringHelperClasses,
+                            mixinNoTouchMatcher,
+                            localVariableDebugKeepClasses,
+                            riskModel,
+                            audit);
+                    transformedNestedJars.put(entry.name(), transformed);
+                    encryptedStrings += transformed.encryptedStrings();
+                    obfuscatedIntegers += transformed.obfuscatedIntegers();
+                    opaqueBranches += transformed.opaqueBranches();
                 }
-                TransformResult transformed = transformClass(
-                        entry.bytes(),
-                        remapper,
-                        plan,
-                        allClasses,
-                        stringRandom,
-                        flattenRandom,
-                        textRemapper,
-                        runtimeStringHelperClasses,
-                        mixinNoTouchMatcher,
-                        localVariableDebugKeepClasses);
-                transformedClasses.put(entry.name(), transformed);
-                encryptedStrings += transformed.encryptedStrings();
-                obfuscatedIntegers += transformed.obfuscatedIntegers();
-                opaqueBranches += transformed.opaqueBranches();
             }
             writeOutputJar(
                     workItem.outputJar(),
                     workItem.jar(),
                     transformedClasses,
+                    transformedNestedJars,
                     remapper,
                     plan,
                     textRemapper,
                     runtimeStringHelperClasses);
         }
+        if (effectiveConfig.contractVerification() == ContractVerificationMode.ENFORCE) {
+            OutputContractVerifier.OutputValidationSummary outputValidation = OutputContractVerifier.verifyContracts(
+                    workItems.stream().map(JarWorkItem::outputJar).toList(),
+                    serviceContracts,
+                    plan,
+                    allClasses.keySet());
+            contractReport.recordOutputValidation(outputValidation);
+        }
 
-        plan.write(effectiveConfig.mappingFile(), effectiveConfig, runtimeStringClasses);
+        plan.write(effectiveConfig.mappingFile(), effectiveConfig, runtimeStringClasses, audit, contractReport);
         validateNoOutputPackageIntersections(workItems);
 
         return new ObfuscationResult(
@@ -140,7 +182,44 @@ final class JarObfuscator {
                 plan.renamedMethods(),
                 encryptedStrings,
                 obfuscatedIntegers,
-                opaqueBranches);
+                opaqueBranches,
+                audit.greenClasses(),
+                audit.yellowClasses(),
+                audit.redClasses(),
+                audit.greenMethods(),
+                audit.yellowMethods(),
+                audit.redMethods());
+    }
+
+    private static MappingPlan buildVerifiedMapping(
+            ObfuscatorConfig config,
+            ProtectionSet protections,
+            LinkageContractAnalyzer analyzer,
+            ContractValidationReport report,
+            Map<String, ClassInfo> classes) throws IOException {
+        final int maxRounds = 3;
+        for (int round = 1; round <= maxRounds; round++) {
+            MappingPlan plan = MappingBuilder.build(classes, config, protections);
+            if (config.contractVerification() == ContractVerificationMode.OFF) {
+                return plan;
+            }
+
+            ContractValidationResult result = analyzer.validate(plan);
+            report.record(round, result);
+            if (result.hasFailures()) {
+                throw new IOException("Contract verification failed; see mapping audit for details.");
+            }
+            if (config.contractVerification() == ContractVerificationMode.REPORT || !result.requiresReplan()) {
+                return plan;
+            }
+            if (!protections.merge(result.suggestedProtections())) {
+                throw new IOException("Contract verification could not derive a safe protection set.");
+            }
+            if (round == maxRounds) {
+                throw new IOException("Contract verification did not converge after " + maxRounds + " rounds.");
+            }
+        }
+        throw new IOException("Contract verification did not produce a mapping.");
     }
 
     static List<String> previewImplicitKeepPatterns(Path inputJar, boolean conservativeMixinRules) throws IOException {
@@ -215,6 +294,19 @@ final class JarObfuscator {
         return List.copyOf(workItems);
     }
 
+    private List<ReadJar> readCompatibilityJars() throws IOException {
+        List<ReadJar> compatibilityJars = new ArrayList<>();
+        Set<Path> seenPaths = new HashSet<>();
+        for (Path compatibilityInput : config.compatibilityInputJars()) {
+            Path normalized = compatibilityInput.toAbsolutePath().normalize();
+            if (!seenPaths.add(normalized)) {
+                continue;
+            }
+            compatibilityJars.add(readJar(compatibilityInput));
+        }
+        return List.copyOf(compatibilityJars);
+    }
+
     private void addWorkItem(
             List<JarWorkItem> workItems,
             Set<Path> inputPaths,
@@ -253,14 +345,20 @@ final class JarObfuscator {
         List<JarEntryData> entries = new ArrayList<>();
         for (JarWorkItem workItem : workItems) {
             entries.addAll(workItem.jar().entries());
+            entries.addAll(workItem.jar().nestedEntries());
         }
         return List.copyOf(entries);
     }
 
-    private static List<ClassInfo> mergeMixinAnalysisClasses(List<JarWorkItem> workItems) {
+    private static List<ClassInfo> mergeMixinAnalysisClasses(
+            List<JarWorkItem> workItems,
+            List<ReadJar> compatibilityJars) {
         List<ClassInfo> classes = new ArrayList<>();
         for (JarWorkItem workItem : workItems) {
             classes.addAll(workItem.jar().mixinAnalysisClasses());
+        }
+        for (ReadJar compatibilityJar : compatibilityJars) {
+            classes.addAll(compatibilityJar.mixinAnalysisClasses());
         }
         return List.copyOf(classes);
     }
@@ -297,6 +395,28 @@ final class JarObfuscator {
             }
         }
         markExternalServiceReachableClasses(entries, classes);
+    }
+
+    private static List<ServiceContract> findServiceContracts(List<JarEntryData> entries) {
+        List<ServiceContract> contracts = new ArrayList<>();
+        for (JarEntryData entry : entries) {
+            if (!entry.name().startsWith(SERVICES)) {
+                continue;
+            }
+            String serviceName = entry.name().substring(SERVICES.length()).trim();
+            if (serviceName.isEmpty()) {
+                continue;
+            }
+            String serviceInternalName = serviceName.replace('.', '/');
+            String text = new String(entry.bytes(), StandardCharsets.UTF_8);
+            for (String line : text.split("\\R")) {
+                String providerName = serviceProviderClassName(line);
+                if (providerName != null) {
+                    contracts.add(new ServiceContract(serviceInternalName, providerName));
+                }
+            }
+        }
+        return List.copyOf(contracts);
     }
 
     private static void markNestedDependencyAncestors(
@@ -416,6 +536,7 @@ final class JarObfuscator {
         Map<String, ClassInfo> classes = new LinkedHashMap<>();
         List<ClassInfo> mixinAnalysisClasses = new ArrayList<>();
         List<ClassInfo> nestedDependencyClasses = new ArrayList<>();
+        List<JarEntryData> nestedEntries = new ArrayList<>();
         Manifest manifest = null;
 
         try (JarFile jar = new JarFile(inputJar.toFile())) {
@@ -444,9 +565,15 @@ final class JarObfuscator {
                         mixinAnalysisClasses.add(info);
                     }
                 } else if (isJarEntry(name)) {
+                    nestedEntries.addAll(readNestedEntries(bytes));
                     List<ClassInfo> nestedClasses = readNestedClasses(bytes);
                     nestedDependencyClasses.addAll(nestedClasses);
                     for (ClassInfo info : nestedClasses) {
+                        info.nestedJarClass = true;
+                        classes.merge(info.name, info, (existing, newer) -> {
+                            existing.mergeFrom(newer);
+                            return existing;
+                        });
                         if (!info.mixinTargets.isEmpty()) {
                             mixinAnalysisClasses.add(info);
                         }
@@ -460,6 +587,7 @@ final class JarObfuscator {
                 classes,
                 List.copyOf(mixinAnalysisClasses),
                 List.copyOf(nestedDependencyClasses),
+                List.copyOf(nestedEntries),
                 manifest);
     }
 
@@ -494,6 +622,29 @@ final class JarObfuscator {
         return classes;
     }
 
+    private static List<JarEntryData> readNestedEntries(byte[] bytes) throws IOException {
+        List<JarEntryData> entries = new ArrayList<>();
+        readNestedEntries(bytes, entries);
+        return List.copyOf(entries);
+    }
+
+    private static void readNestedEntries(byte[] bytes, List<JarEntryData> entries) throws IOException {
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(bytes))) {
+            ZipEntry entry;
+            while ((entry = in.getNextEntry()) != null) {
+                if (entry.isDirectory()) {
+                    continue;
+                }
+
+                byte[] entryBytes = in.readAllBytes();
+                entries.add(new JarEntryData(entry.getName(), entryBytes, entry.getTime()));
+                if (isJarEntry(entry.getName())) {
+                    readNestedEntries(entryBytes, entries);
+                }
+            }
+        }
+    }
+
     private static ObfuscatorConfig withImplicitKeepPatterns(
             ObfuscatorConfig config,
             List<String> implicitKeepPatterns) {
@@ -513,6 +664,7 @@ final class JarObfuscator {
                 config.outputJar(),
                 config.mappingFile(),
                 config.auxiliaryInputJars(),
+                config.compatibilityInputJars(),
                 config.seed(),
                 config.renameClasses(),
                 config.renameMembers(),
@@ -520,6 +672,8 @@ final class JarObfuscator {
                 config.stripDebug(),
                 config.renamePackages(),
                 config.nameMode(),
+                config.profile(),
+                config.contractVerification(),
                 config.conservativeMixinRules(),
                 config.conservativeExternalRules(),
                 config.packagePrefixRules(),
@@ -553,6 +707,7 @@ final class JarObfuscator {
                 config.outputJar(),
                 config.mappingFile(),
                 config.auxiliaryInputJars(),
+                config.compatibilityInputJars(),
                 config.seed(),
                 config.renameClasses(),
                 config.renameMembers(),
@@ -560,6 +715,8 @@ final class JarObfuscator {
                 config.stripDebug(),
                 config.renamePackages(),
                 config.nameMode(),
+                config.profile(),
+                config.contractVerification(),
                 config.conservativeMixinRules(),
                 config.conservativeExternalRules(),
                 List.copyOf(rules),
@@ -593,6 +750,7 @@ final class JarObfuscator {
                 config.outputJar(),
                 config.mappingFile(),
                 config.auxiliaryInputJars(),
+                config.compatibilityInputJars(),
                 config.seed(),
                 config.renameClasses(),
                 config.renameMembers(),
@@ -600,6 +758,8 @@ final class JarObfuscator {
                 config.stripDebug(),
                 config.renamePackages(),
                 config.nameMode(),
+                config.profile(),
+                config.contractVerification(),
                 config.conservativeMixinRules(),
                 config.conservativeExternalRules(),
                 List.copyOf(rules),
@@ -654,17 +814,17 @@ final class JarObfuscator {
     }
 
     private ObfuscatorConfig withAutomaticAuxiliaryPackagePrefixes(List<JarWorkItem> workItems) {
-        if (!config.renamePackages() || config.auxiliaryInputJars().isEmpty()) {
+        if (!config.renamePackages()
+                || (config.auxiliaryInputJars().isEmpty() && config.compatibilityInputJars().isEmpty())) {
             return config;
         }
 
         Map<Path, String> automaticPackagePrefixes = new LinkedHashMap<>();
         Map<String, String> automaticPackagePrefixByClass = new LinkedHashMap<>();
         Set<String> usedPrefixes = new HashSet<>();
-        NameGenerator generator = new NameGenerator(NameMode.ASCII);
 
         for (JarWorkItem workItem : workItems) {
-            String targetPrefix = nextAutomaticPackagePrefix(generator, usedPrefixes);
+            String targetPrefix = nextInputPackagePrefix(workItem.inputJar(), config.seed(), usedPrefixes);
             automaticPackagePrefixes.put(workItem.inputJar(), targetPrefix);
             List<String> classNames = new ArrayList<>(workItem.jar().classes().keySet());
             Collections.sort(classNames);
@@ -681,6 +841,7 @@ final class JarObfuscator {
                 config.outputJar(),
                 config.mappingFile(),
                 config.auxiliaryInputJars(),
+                config.compatibilityInputJars(),
                 config.seed(),
                 config.renameClasses(),
                 config.renameMembers(),
@@ -688,12 +849,26 @@ final class JarObfuscator {
                 config.stripDebug(),
                 config.renamePackages(),
                 config.nameMode(),
+                config.profile(),
+                config.contractVerification(),
                 config.conservativeMixinRules(),
                 config.conservativeExternalRules(),
                 config.packagePrefixRules(),
                 automaticPackagePrefixes,
                 automaticPackagePrefixByClass,
                 config.keepPatterns());
+    }
+
+    private static String nextInputPackagePrefix(Path inputJar, long seed, Set<String> usedPrefixes) {
+        long pathHash = inputJar.toAbsolutePath().normalize().toString().hashCode() & 0xffffffffL;
+        long namespaceHash = (pathHash << 32) ^ seed ^ 0x6f62667573636174L;
+        String base = "n" + Long.toUnsignedString(namespaceHash, 36);
+        String candidate = base;
+        int suffix = 1;
+        while (!usedPrefixes.add(candidate)) {
+            candidate = base + "x" + Integer.toUnsignedString(suffix++, 36);
+        }
+        return candidate;
     }
 
     private static Map<Path, String> runtimeStringClasses(
@@ -704,7 +879,18 @@ final class JarObfuscator {
             return Map.of();
         }
         if (workItems.size() == 1) {
-            return Map.of(workItems.getFirst().inputJar(), plan.runtimeStringClass());
+            JarWorkItem workItem = workItems.getFirst();
+            String packageName = config.automaticPackagePrefixes().get(workItem.inputJar());
+            if (packageName == null) {
+                return Map.of(workItem.inputJar(), plan.runtimeStringClass());
+            }
+            Set<String> usedNames = new HashSet<>(plan.classMap().keySet());
+            usedNames.addAll(plan.classMap().values());
+            String runtimeClass = nextRuntimeStringClass(
+                    new NameGenerator(config.nameMode()),
+                    packageName,
+                    usedNames);
+            return Map.of(workItem.inputJar(), runtimeClass);
         }
 
         Map<Path, String> runtimeClasses = new LinkedHashMap<>();
@@ -856,20 +1042,31 @@ final class JarObfuscator {
             NameTextRemapper textRemapper,
             List<String> runtimeStringClasses,
             GlobMatcher mixinNoTouchMatcher,
-            Set<String> localVariableDebugKeepClasses) {
+            Set<String> localVariableDebugKeepClasses,
+            TransformRiskModel riskModel,
+            TransformAudit audit) {
         ClassReader reader = new ClassReader(input);
         String className = reader.getClassName();
+        ClassRisk classRisk = riskModel.classRisk(className);
+        audit.recordClass(className, classRisk);
         if (mixinNoTouchMatcher.matches(className)) {
             return new TransformResult(input, 0, 0, 0);
         }
 
         ClassInfo classInfo = classes.get(className);
+        MethodTransformPlan transformPlan = riskModel.planForClass(className, remapper, plan);
+        for (MethodTransformDecision decision : transformPlan.decisions()) {
+            audit.recordMethodPlan(decision);
+        }
         boolean preserveMixinConstructors = classInfo != null && !classInfo.mixinTargets.isEmpty();
         boolean preserveLocalVariableDebug = localVariableDebugKeepClasses.contains(className);
         boolean preserveBridgeLineNumbers = classInfo != null && hasBridgeMethod(classInfo);
-        boolean runAdvancedTransforms = config.encryptStrings();
-        boolean runFrameComputingTransforms = runAdvancedTransforms && canFlattenClass(input, classes);
-        boolean runFlattening = runFrameComputingTransforms;
+        boolean runConstantEncryption = transformPlan.hasAnyConstantEncryption();
+        boolean runFrameComputingTransforms = (runConstantEncryption
+                || transformPlan.hasAnyOpaqueBranch()
+                || transformPlan.hasAnyFlattening())
+                && canFlattenClass(input, classes);
+        boolean runFlattening = runFrameComputingTransforms && transformPlan.hasAnyFlattening();
         int writerFlags = runFrameComputingTransforms
                 ? ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS
                 : ClassWriter.COMPUTE_MAXS;
@@ -879,14 +1076,23 @@ final class JarObfuscator {
         ClassVisitor visitor = new BridgeMethodNormalizingClassVisitor(Opcodes.ASM9, writer);
 
         if (runFlattening) {
-            visitor = new ControlFlowFlatteningClassVisitor(Opcodes.ASM9, visitor, flattenRandom);
+            visitor = new ControlFlowFlatteningClassVisitor(
+                    Opcodes.ASM9,
+                    visitor,
+                    remapper.map(className),
+                    transformPlan,
+                    audit,
+                    flattenRandom);
         }
 
         StringEncryptingClassVisitor stringVisitor = null;
-        if (runAdvancedTransforms) {
+        if (runConstantEncryption || transformPlan.hasAnyOpaqueBranch() || config.renameClasses()) {
             stringVisitor = new StringEncryptingClassVisitor(
                     Opcodes.ASM9,
                     visitor,
+                    remapper.map(className),
+                    transformPlan,
+                    audit,
                     stringRandom,
                     runtimeStringClasses,
                     plan.runtimeStringMethods(),
@@ -912,12 +1118,16 @@ final class JarObfuscator {
         int flags = config.stripDebug() && !preserveLocalVariableDebug && !customDebugStrip
                 ? ClassReader.SKIP_DEBUG
                 : 0;
-        if (runAdvancedTransforms) {
+        if (runConstantEncryption || transformPlan.hasAnyOpaqueBranch() || runFlattening) {
             flags |= ClassReader.EXPAND_FRAMES;
         }
         reader.accept(visitor, flags);
+        byte[] output = writer.toByteArray();
+        if (config.contractVerification() == ContractVerificationMode.ENFORCE) {
+            BytecodeContractVerifier.verify(remapper.map(className), output);
+        }
         return new TransformResult(
-                writer.toByteArray(),
+                output,
                 stringVisitor == null ? 0 : stringVisitor.encryptedStrings(),
                 stringVisitor == null ? 0 : stringVisitor.obfuscatedIntegers(),
                 stringVisitor == null ? 0 : stringVisitor.opaqueBranches());
@@ -936,6 +1146,7 @@ final class JarObfuscator {
             Path outputJar,
             ReadJar readJar,
             Map<String, TransformResult> transformedClasses,
+            Map<String, NestedTransformResult> transformedNestedJars,
             PlanRemapper remapper,
             MappingPlan plan,
             NameTextRemapper textRemapper,
@@ -976,7 +1187,11 @@ final class JarObfuscator {
                 }
 
                 if (isJarEntry(name)) {
-                    writeEntry(out, written, name, remapNestedJar(entry.bytes(), remapper, plan, textRemapper), entry.time());
+                    NestedTransformResult transformed = transformedNestedJars.get(name);
+                    if (transformed == null) {
+                        throw new IOException("Missing nested JAR transformation: " + name);
+                    }
+                    writeEntry(out, written, name, transformed.bytes(), entry.time());
                     continue;
                 }
 
@@ -1066,14 +1281,26 @@ final class JarObfuscator {
         return prefix + plan.mapBinaryClassName(trimmed) + suffix + right;
     }
 
-    private static byte[] remapNestedJar(
+    private NestedTransformResult transformNestedJar(
             byte[] bytes,
             PlanRemapper remapper,
             MappingPlan plan,
-            NameTextRemapper textRemapper) throws IOException {
+            Map<String, ClassInfo> classes,
+            Random stringRandom,
+            Random flattenRandom,
+            NameTextRemapper textRemapper,
+            List<String> runtimeStringClasses,
+            GlobMatcher mixinNoTouchMatcher,
+            Set<String> localVariableDebugKeepClasses,
+            TransformRiskModel riskModel,
+            TransformAudit audit) throws IOException {
         boolean changed = false;
         Set<String> written = new HashSet<>();
         ByteArrayOutputStream buffer = new ByteArrayOutputStream(bytes.length);
+        int encryptedStrings = 0;
+        int obfuscatedIntegers = 0;
+        int opaqueBranches = 0;
+        List<String> nestedRuntimeStringClasses = List.of();
 
         try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(bytes));
              ZipOutputStream out = new ZipOutputStream(buffer)) {
@@ -1094,24 +1321,48 @@ final class JarObfuscator {
                 String outputName = name;
 
                 if (isClassEntry(name)) {
-                    boolean remapReferences = textRemapper.containsOriginalName(entryBytes);
-                    boolean normalizeBridgeMethods = hasTrimmableTrailingBridgeLabel(entryBytes);
-                    if (remapReferences || normalizeBridgeMethods) {
-                        outputBytes = remapClassReferences(
-                                entryBytes,
-                                remapper,
-                                remapReferences,
-                                normalizeBridgeMethods);
-                        outputName = classEntryPrefix(name)
-                                + new ClassReader(outputBytes).getClassName()
-                                + ".class";
-                    }
+                    TransformResult transformed = transformClass(
+                            entryBytes,
+                            remapper,
+                            plan,
+                            classes,
+                            stringRandom,
+                            flattenRandom,
+                            textRemapper,
+                            nestedRuntimeStringClasses,
+                            mixinNoTouchMatcher,
+                            localVariableDebugKeepClasses,
+                            riskModel,
+                            audit);
+                    outputBytes = transformed.bytes();
+                    outputName = classEntryPrefix(name)
+                            + new ClassReader(outputBytes).getClassName()
+                            + ".class";
+                    encryptedStrings += transformed.encryptedStrings();
+                    obfuscatedIntegers += transformed.obfuscatedIntegers();
+                    opaqueBranches += transformed.opaqueBranches();
                 } else if (name.startsWith(SERVICES)) {
                     ServiceFile service = remapServiceFile(name, entryBytes, plan);
                     outputName = service.name();
                     outputBytes = service.bytes();
                 } else if (isJarEntry(name)) {
-                    outputBytes = remapNestedJar(entryBytes, remapper, plan, textRemapper);
+                    NestedTransformResult transformed = transformNestedJar(
+                            entryBytes,
+                            remapper,
+                            plan,
+                            classes,
+                            stringRandom,
+                            flattenRandom,
+                            textRemapper,
+                            runtimeStringClasses,
+                            mixinNoTouchMatcher,
+                            localVariableDebugKeepClasses,
+                            riskModel,
+                            audit);
+                    outputBytes = transformed.bytes();
+                    encryptedStrings += transformed.encryptedStrings();
+                    obfuscatedIntegers += transformed.obfuscatedIntegers();
+                    opaqueBranches += transformed.opaqueBranches();
                 } else {
                     outputBytes = remapResourceEntry(name, entryBytes, remapper, textRemapper);
                 }
@@ -1121,50 +1372,11 @@ final class JarObfuscator {
                 }
                 writeZipEntry(out, written, outputName, outputBytes, entry.getTime());
             }
+
         }
 
-        return changed ? buffer.toByteArray() : bytes;
-    }
-
-    private static byte[] remapClassReferences(
-            byte[] bytes,
-            PlanRemapper remapper,
-            boolean remapReferences,
-            boolean normalizeBridgeMethods) {
-        ClassReader reader = new ClassReader(bytes);
-        ClassWriter writer = new ClassWriter(0);
-        ClassVisitor visitor = writer;
-        if (normalizeBridgeMethods) {
-            visitor = new BridgeMethodNormalizingClassVisitor(Opcodes.ASM9, visitor);
-        }
-        if (remapReferences) {
-            visitor = new AnnotationKeepingClassRemapper(visitor, remapper);
-        }
-        reader.accept(visitor, 0);
-        return writer.toByteArray();
-    }
-
-    private static boolean hasTrimmableTrailingBridgeLabel(byte[] bytes) {
-        ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
-        for (MethodNode method : node.methods) {
-            if ((method.access & Opcodes.ACC_BRIDGE) == 0
-                    || (method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
-                    || !isEmpty(method.tryCatchBlocks)
-                    || !isEmpty(method.visibleLocalVariableAnnotations)
-                    || !isEmpty(method.invisibleLocalVariableAnnotations)) {
-                continue;
-            }
-            AbstractInsnNode last = method.instructions.getLast();
-            if (last instanceof LabelNode) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean isEmpty(List<?> values) {
-        return values == null || values.isEmpty();
+        byte[] output = changed ? buffer.toByteArray() : bytes;
+        return new NestedTransformResult(output, encryptedStrings, obfuscatedIntegers, opaqueBranches);
     }
 
     private static boolean canFlattenClass(byte[] bytes, Map<String, ClassInfo> classes) {
@@ -1355,6 +1567,12 @@ final class JarObfuscator {
     private static String remapMixinJsonConfigShape(String text, PlanRemapper remapper) {
         String packageName = jsonStringValue(text, "package");
         String mappedPackageName = mapMixinJsonPackageName(packageName, remapper);
+        if (mappedPackageName != null && mappedPackageName.equals(packageName)) {
+            String inferredPackageName = inferMappedMixinJsonPackageName(text, packageName, remapper);
+            if (inferredPackageName != null) {
+                mappedPackageName = inferredPackageName;
+            }
+        }
         String remapped = remapMixinJsonClassArray(text, "mixins", packageName, mappedPackageName, remapper);
         remapped = remapMixinJsonClassArray(remapped, "client", packageName, mappedPackageName, remapper);
         remapped = remapMixinJsonClassArray(remapped, "server", packageName, mappedPackageName, remapper);
@@ -1372,6 +1590,75 @@ final class JarObfuscator {
         String internalPackage = packageName.trim().replace('.', '/');
         String mapped = remapper.mapPackageName(internalPackage);
         return mapped.equals(internalPackage) ? packageName : mapped.replace('/', '.');
+    }
+
+    private static String inferMappedMixinJsonPackageName(
+            String text,
+            String packageName,
+            PlanRemapper remapper) {
+        if (packageName == null || packageName.isBlank()) {
+            return null;
+        }
+
+        List<String> mappedPackages = new ArrayList<>();
+        for (String key : List.of("mixins", "client", "server")) {
+            Matcher arrayMatcher = Pattern
+                    .compile("(\"" + Pattern.quote(key) + "\"\\s*:\\s*\\[)(.*?)(\\])", Pattern.DOTALL)
+                    .matcher(text);
+            while (arrayMatcher.find()) {
+                Matcher valueMatcher = Pattern.compile("\"((?:\\\\.|[^\"\\\\])*)\"")
+                        .matcher(arrayMatcher.group(2));
+                while (valueMatcher.find()) {
+                    String value = unescapeJsonString(valueMatcher.group(1));
+                    String original = mixinJsonBinaryClassName(value, packageName);
+                    if (original == null) {
+                        return null;
+                    }
+                    String mapped = remapper.mapMixinClassString(original).replace('/', '.');
+                    if (mapped.equals(original)) {
+                        return null;
+                    }
+                    int dot = mapped.lastIndexOf('.');
+                    if (dot <= 0) {
+                        return null;
+                    }
+                    mappedPackages.add(mapped.substring(0, dot));
+                }
+            }
+        }
+
+        if (mappedPackages.isEmpty()) {
+            return null;
+        }
+
+        String common = mappedPackages.getFirst();
+        for (int i = 1; i < mappedPackages.size(); i++) {
+            common = commonBinaryPackagePrefix(common, mappedPackages.get(i));
+            if (common == null) {
+                return null;
+            }
+        }
+        return common;
+    }
+
+    private static String mixinJsonBinaryClassName(String value, String packageName) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String candidate = value.trim().replace('/', '.');
+        String packagePrefix = packageName.trim() + ".";
+        return candidate.startsWith(packagePrefix) ? candidate : packagePrefix + candidate;
+    }
+
+    private static String commonBinaryPackagePrefix(String left, String right) {
+        String[] leftParts = left.split("\\.");
+        String[] rightParts = right.split("\\.");
+        int length = Math.min(leftParts.length, rightParts.length);
+        int matched = 0;
+        while (matched < length && leftParts[matched].equals(rightParts[matched])) {
+            matched++;
+        }
+        return matched == 0 ? null : String.join(".", java.util.Arrays.copyOf(leftParts, matched));
     }
 
     private static String remapMixinJsonClassArray(
@@ -1847,6 +2134,33 @@ final class JarObfuscator {
             addMixinMemberReferenceKeepPatterns(keep, classes, info.mixinNoRemapMemberReferences);
         }
         return List.copyOf(keep);
+    }
+
+    private static List<String> findCompatibilityReferenceKeepPatterns(
+            List<ReadJar> compatibilityJars,
+            Map<String, ClassInfo> classes) {
+        Set<String> keep = new LinkedHashSet<>();
+        for (ReadJar compatibilityJar : compatibilityJars) {
+            for (ClassInfo info : compatibilityJar.classes().values()) {
+                addCompatibilityReferences(keep, classes, info);
+            }
+            for (ClassInfo info : compatibilityJar.nestedDependencyClasses()) {
+                addCompatibilityReferences(keep, classes, info);
+            }
+        }
+        return List.copyOf(keep);
+    }
+
+    private static void addCompatibilityReferences(
+            Set<String> keep,
+            Map<String, ClassInfo> classes,
+            ClassInfo info) {
+        for (String reference : info.classReferences) {
+            addKnownInternalClass(keep, classes, reference);
+        }
+        for (String reference : info.reflectiveClassReferences) {
+            addKnownInternalClass(keep, classes, reference);
+        }
     }
 
     private static void addMixinMethodSelectorKeepPatterns(
@@ -2621,10 +2935,14 @@ final class JarObfuscator {
             Map<String, ClassInfo> classes,
             List<ClassInfo> mixinAnalysisClasses,
             List<ClassInfo> nestedDependencyClasses,
+            List<JarEntryData> nestedEntries,
             Manifest manifest) {
     }
 
     private record TransformResult(byte[] bytes, int encryptedStrings, int obfuscatedIntegers, int opaqueBranches) {
+    }
+
+    private record NestedTransformResult(byte[] bytes, int encryptedStrings, int obfuscatedIntegers, int opaqueBranches) {
     }
 
     private record ServiceFile(String name, byte[] bytes) {

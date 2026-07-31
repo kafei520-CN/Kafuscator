@@ -14,6 +14,9 @@ public class Hello {
         if (!"Kafuscator".equals(LambdaProbe.touch())) {
             throw new IllegalStateException("lambda probe failed");
         }
+        if (!"covariant".equals(CovariantLambdaProbe.touch())) {
+            throw new IllegalStateException("covariant lambda probe failed");
+        }
         if (!"entry:5".equals(ExternalOverrideProbe.touch())) {
             throw new IllegalStateException("external override probe failed");
         }
@@ -34,6 +37,12 @@ public class Hello {
         }
         if (!"guarded".equals(com.guardroot.PackageGuardCaller.touch())) {
             throw new IllegalStateException("package guard probe failed");
+        }
+        if (!"then:beta:2".equals(ComplexConcatProbe.touch(true))) {
+            throw new IllegalStateException("complex concat probe failed");
+        }
+        if (!"record:7".equals(RecordReflectionProbe.touch())) {
+            throw new IllegalStateException("record reflection probe failed");
         }
         KotlinObjectLike objectLike = (KotlinObjectLike) KotlinObjectLike.class.getField("INSTANCE").get(null);
         if (!"singleton".equals(objectLike.name())) {

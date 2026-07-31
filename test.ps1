@@ -209,6 +209,8 @@ $loaderBuild = Join-Path $root "build\loader-classes"
 $nestedSourceRoot = Join-Path $root "build\nested-mixin-src"
 $nestedBuild = Join-Path $root "build\nested-mixin-classes"
 $nestedEntryRoot = Join-Path $root "build\nested-jar-entry"
+$compatibilitySourceRoot = Join-Path $root "build\compatibility-mixin-src"
+$compatibilityBuild = Join-Path $root "build\compatibility-mixin-classes"
 if (Test-Path -LiteralPath $externalBuild) {
     Remove-Item -LiteralPath $externalBuild -Recurse -Force
 }
@@ -227,10 +229,17 @@ if (Test-Path -LiteralPath $nestedBuild) {
 if (Test-Path -LiteralPath $nestedEntryRoot) {
     Remove-Item -LiteralPath $nestedEntryRoot -Recurse -Force
 }
+if (Test-Path -LiteralPath $compatibilitySourceRoot) {
+    Remove-Item -LiteralPath $compatibilitySourceRoot -Recurse -Force
+}
+if (Test-Path -LiteralPath $compatibilityBuild) {
+    Remove-Item -LiteralPath $compatibilityBuild -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $externalBuild | Out-Null
 New-Item -ItemType Directory -Force -Path $exampleBuild | Out-Null
 New-Item -ItemType Directory -Force -Path $loaderBuild | Out-Null
 New-Item -ItemType Directory -Force -Path $nestedBuild | Out-Null
+New-Item -ItemType Directory -Force -Path $compatibilityBuild | Out-Null
 
 $externalSources = Get-ChildItem -Path (Join-Path $root "examples\external\src") -Recurse -Filter *.java |
     ForEach-Object { $_.FullName }
@@ -242,6 +251,34 @@ $externalJar = Join-Path $root "build\external-deps.jar"
 $sources = Get-ChildItem -Path (Join-Path $root "examples\hello\src") -Recurse -Filter *.java |
     ForEach-Object { $_.FullName }
 & $javac -g -encoding UTF-8 -cp $externalJar -d $exampleBuild $sources
+
+$nestedContractPackageDir = Join-Path $nestedSourceRoot "com\example\contract"
+New-Item -ItemType Directory -Force -Path $nestedContractPackageDir | Out-Null
+$nestedContractSource = Join-Path $nestedContractPackageDir "NestedContract.java"
+[System.IO.File]::WriteAllText(
+    $nestedContractSource,
+    @'
+package com.example.contract;
+
+public interface NestedContract {
+    boolean isRemoved();
+}
+'@,
+    [System.Text.UTF8Encoding]::new($false))
+$nestedContractBaseSource = Join-Path $nestedContractPackageDir "NestedContractBase.java"
+[System.IO.File]::WriteAllText(
+    $nestedContractBaseSource,
+    @'
+package com.example.contract;
+
+public class NestedContractBase {
+    public boolean isRemoved() {
+        return false;
+    }
+}
+'@,
+    [System.Text.UTF8Encoding]::new($false))
+& $javac -g -encoding UTF-8 -d $exampleBuild $nestedContractSource $nestedContractBaseSource
 
 $loaderSources = Get-ChildItem -Path (Join-Path $root "examples\loader\src") -Recurse -Filter *.java |
     ForEach-Object { $_.FullName }
@@ -313,7 +350,23 @@ public final class NestedExternalChild extends NestedDependencyBase {
 }
 '@,
     [System.Text.UTF8Encoding]::new($false))
-& $javac -g -encoding UTF-8 -cp $exampleBuild -d $nestedBuild $nestedMixinSource $nestedExternalChildSource
+$nestedInheritedInterfaceChildSource = Join-Path $nestedPackageDir "NestedInheritedInterfaceChild.java"
+[System.IO.File]::WriteAllText(
+    $nestedInheritedInterfaceChildSource,
+    @'
+package com.example.nested;
+
+import com.example.contract.NestedContract;
+import com.example.contract.NestedContractBase;
+
+public final class NestedInheritedInterfaceChild extends NestedContractBase implements NestedContract {
+}
+'@,
+    [System.Text.UTF8Encoding]::new($false))
+& $javac -g -encoding UTF-8 -cp $exampleBuild -d $nestedBuild `
+    $nestedMixinSource `
+    $nestedExternalChildSource `
+    $nestedInheritedInterfaceChildSource
 $nestedJar = Join-Path $root "build\nested-mixin.jar"
 if (Test-Path -LiteralPath $nestedJar) {
     Remove-Item -LiteralPath $nestedJar -Force
@@ -323,6 +376,33 @@ $nestedJarEntryDir = Join-Path $nestedEntryRoot "META-INF\jarjar"
 New-Item -ItemType Directory -Force -Path $nestedJarEntryDir | Out-Null
 Copy-Item -LiteralPath $nestedJar -Destination (Join-Path $nestedJarEntryDir "nested-mixin.jar") -Force
 & $jar --update --file $helloJar -C $nestedEntryRoot .
+
+$compatibilityPackageDir = Join-Path $compatibilitySourceRoot "com\example\compat"
+New-Item -ItemType Directory -Force -Path $compatibilityPackageDir | Out-Null
+$compatibilityMixinSource = Join-Path $compatibilityPackageDir "ExternalBridgeMixin.java"
+[System.IO.File]::WriteAllText(
+    $compatibilityMixinSource,
+    @'
+package com.example.compat;
+
+import com.example.BridgeStorage;
+import com.example.BridgeTarget;
+import org.spongepowered.asm.mixin.Mixin;
+
+@Mixin(BridgeTarget.class)
+public abstract class ExternalBridgeMixin extends BridgeStorage<String> {
+    public void invokeBridge(String value) {
+        super.remove(value);
+    }
+}
+'@,
+    [System.Text.UTF8Encoding]::new($false))
+& $javac -g -encoding UTF-8 -cp $exampleBuild -d $compatibilityBuild $compatibilityMixinSource
+$compatibilityFixtureJar = Join-Path $root "build\compatibility-mixin.jar"
+if (Test-Path -LiteralPath $compatibilityFixtureJar) {
+    Remove-Item -LiteralPath $compatibilityFixtureJar -Force
+}
+& $jar --create --file $compatibilityFixtureJar -C $compatibilityBuild .
 
 $originalOutput = (& $java -cp "$helloJar;$externalJar" com.example.Hello).Trim()
 if ($originalOutput -ne "Hello, Kafuscator from industrial") {
@@ -335,6 +415,9 @@ if (Select-String -LiteralPath $defaultMap -SimpleMatch "com/example/InternalEnt
 }
 if (-not (Select-String -LiteralPath $defaultMap -SimpleMatch "# conservativeExternalRules: false" -Quiet)) {
     throw "Default mapping should record conservativeExternalRules=false."
+}
+if (-not (Select-String -LiteralPath $defaultMap -SimpleMatch "# profile: custom" -Quiet)) {
+    throw "Default mapping should record profile=custom."
 }
 if (Select-String -LiteralPath $defaultMap -SimpleMatch "com/example/ExternalServiceProvider.name()Ljava/lang/String;" -Quiet) {
     throw "External ServiceLoader provider method should not be remapped by default: com/example/ExternalServiceProvider.name()Ljava/lang/String;"
@@ -352,7 +435,41 @@ if (Select-String -LiteralPath $defaultMap -SimpleMatch "com/example/ExternalScr
     throw "Public external superclass override should not be remapped by default: com/example/ExternalScreenProbe.render(Ljava/lang/StringBuilder;)V"
 }
 
-& $java -jar (Join-Path $root "build\kafuscator.jar") -i $helloJar -o $obfJar --map $map --seed 1337 --rename-packages --external-conservative | Out-Host
+& $java -jar (Join-Path $root "build\kafuscator.jar") -i $helloJar -o $obfJar --map $map --seed 1337 --profile compat-strong | Out-Host
+
+if (-not (Select-String -LiteralPath $map -SimpleMatch "[contract-validation]" -Quiet)) {
+    throw "compat-strong mapping should include contract validation audit."
+}
+if (-not (Select-String -LiteralPath $map -SimpleMatch "mode=enforce" -Quiet)) {
+    throw "compat-strong should enable enforce contract verification by default."
+}
+if (-not (Select-String -LiteralPath $map -Pattern "^round=.*failed=0" -Quiet)) {
+    throw "compat-strong contract validation should have no failed findings."
+}
+if (-not (Select-String -LiteralPath $map -Pattern "^round=.*verified=[1-9][0-9]*" -Quiet)) {
+    throw "compat-strong contract validation should verify at least one linkage contract."
+}
+if (-not (Select-String -LiteralPath $map -Pattern "^round=1 .*protected=[1-9][0-9]*" -Quiet)) {
+    throw "compat-strong contract validation should demonstrate automatic protection replanning."
+}
+if (-not (Select-String -LiteralPath $map -Pattern "^round=.*verified-kinds=.*lambda=" -Quiet)) {
+    throw "compat-strong contract validation should audit LambdaMetafactory linkage."
+}
+if (-not (Select-String -LiteralPath $map -Pattern "^round=.*verified-kinds=.*service-loader=" -Quiet)) {
+    throw "compat-strong contract validation should audit ServiceLoader linkage."
+}
+if (-not (Select-String -LiteralPath $map -SimpleMatch "output service-loader=verified contracts=" -Quiet)) {
+    throw "compat-strong should validate ServiceLoader contracts in the written output."
+}
+if (-not (Select-String -LiteralPath $map -SimpleMatch "output lambda=verified contracts=" -Quiet)) {
+    throw "compat-strong should validate LambdaMetafactory contracts in the written output."
+}
+if (-not (Select-String -LiteralPath $map -SimpleMatch "output interface-dispatch=verified contracts=" -Quiet)) {
+    throw "compat-strong should validate inherited interface contracts in the written output."
+}
+if (-not (Select-String -LiteralPath $map -Pattern "^round=.*verified-kinds=.*interface-dispatch=" -Quiet)) {
+    throw "compat-strong contract validation should audit inherited interface dispatch."
+}
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -380,6 +497,25 @@ function Read-ZipEntryText($jarPath, $entryName) {
     return [System.Text.Encoding]::UTF8.GetString((Read-ZipEntryBytes $jarPath $entryName))
 }
 
+function Assert-NestedJarEntryExists($jarPath, $nestedJarEntry, $entryName) {
+    $nestedBytes = Read-ZipEntryBytes $jarPath $nestedJarEntry
+    $stream = New-Object System.IO.MemoryStream
+    $stream.Write($nestedBytes, 0, $nestedBytes.Length)
+    $stream.Position = 0
+    $archive = New-Object System.IO.Compression.ZipArchive(
+        $stream,
+        [System.IO.Compression.ZipArchiveMode]::Read,
+        $false)
+    try {
+        if (-not $archive.GetEntry($entryName)) {
+            throw "Missing nested JAR entry: $nestedJarEntry!/$entryName"
+        }
+    } finally {
+        $archive.Dispose()
+        $stream.Dispose()
+    }
+}
+
 function Assert-BytesEqual($left, $right, $label) {
     if ($left.Length -ne $right.Length) {
         throw "$label byte length differs: $($left.Length) != $($right.Length)"
@@ -387,19 +523,6 @@ function Assert-BytesEqual($left, $right, $label) {
     for ($i = 0; $i -lt $left.Length; $i++) {
         if ($left[$i] -ne $right[$i]) {
             throw "$label bytes differ at offset $i"
-        }
-    }
-}
-
-function Assert-AdvancedMixinTransform($bytes, $label) {
-    $needles = @(
-        "java/lang/invoke/CallSite",
-        "java/lang/IllegalStateException"
-    )
-    foreach ($needle in $needles) {
-        $pattern = [System.Text.Encoding]::UTF8.GetBytes($needle)
-        if ((IndexOfBytes $bytes $pattern) -lt 0) {
-            throw "Mixin class should receive advanced bytecode transforms by default: $label missing $needle"
         }
     }
 }
@@ -578,6 +701,12 @@ function Assert-MixinSafeInternalName($name, $label) {
     }
 }
 
+function Assert-RiskMethodLine($mapPath, $needle, $label) {
+    if (-not (Select-String -LiteralPath $mapPath -SimpleMatch $needle -Quiet)) {
+        throw "Missing risk audit method line for ${label}: $needle"
+    }
+}
+
 $mappedTargetClass = "com/example/TargetRenderer"
 $mappedBridgeTargetClass = "com/example/BridgeTarget"
 $mappedBridgeMixinClass = Read-ClassMapping $map "com/example/mixin/BridgeStorageMixin"
@@ -592,6 +721,7 @@ $mappedRenderShadowsMethod = "renderShadows"
 $mappedInvokeOnlyMethod = "invokeOnly"
 $mappedRelayMethod = "relay"
 $mappedSnapshotsMethod = Read-MethodMapping $map "com/example/FrameSupplier.snapshots()Ljava/util/Map;"
+$mappedCovariantFactoryMethod = Read-MethodMapping $map 'com/example/CovariantLambdaProbe$StandardFactory.create(Lcom/example/CovariantLambdaProbe$RecipeInput;)Lcom/example/CovariantLambdaProbe$Recipe;'
 $mappedFrameCountField = "frameCount"
 $mappedKotlinObjectNameField = Read-FieldMapping $map "com/example/KotlinObjectLike.name Ljava/lang/String;"
 if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer ->" -Quiet) {
@@ -610,7 +740,7 @@ foreach ($memberKey in @(
     "com/example/TargetRenderer.relay(Lcom/example/MixinDependency;)Lcom/example/MixinDependency;",
     "com/example/TargetRenderer.frameCount I"
 )) {
-    if (Select-String -LiteralPath $map -SimpleMatch $memberKey -Quiet) {
+    if (Select-String -LiteralPath $map -SimpleMatch "$memberKey ->" -Quiet) {
         throw "Mixin annotation target member should not be remapped when annotations are left untouched: $memberKey"
     }
 }
@@ -629,8 +759,17 @@ if (Select-String -LiteralPath $map -SimpleMatch "com/example/mixin/BridgeStorag
 if ($mappedSnapshotsMethod -eq "snapshots") {
     throw "Lambda functional interface method should be remapped: com/example/FrameSupplier.snapshots()Ljava/util/Map;"
 }
+if ($mappedCovariantFactoryMethod -eq "create") {
+    throw "Covariant lambda functional interface method should be remapped: com/example/CovariantLambdaProbe`$StandardFactory.create(Lcom/example/CovariantLambdaProbe`$RecipeInput;)Lcom/example/CovariantLambdaProbe`$Recipe;"
+}
 if ($mappedKotlinObjectNameField -eq "name") {
     throw "Non-INSTANCE Kotlin object field should still be remapped: com/example/KotlinObjectLike.name Ljava/lang/String;"
+}
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/RecordReflectionProbe.label Ljava/lang/String; ->" -Quiet) {
+    throw "Record component field should not be remapped: com/example/RecordReflectionProbe.label"
+}
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/RecordReflectionProbe.label()Ljava/lang/String; ->" -Quiet) {
+    throw "Record component accessor should not be remapped: com/example/RecordReflectionProbe.label()Ljava/lang/String;"
 }
 if (Select-String -LiteralPath $map -SimpleMatch "com/example/KotlinObjectLike.INSTANCE Lcom/example/KotlinObjectLike;" -Quiet) {
     throw "Kotlin object INSTANCE field should not be remapped."
@@ -638,6 +777,23 @@ if (Select-String -LiteralPath $map -SimpleMatch "com/example/KotlinObjectLike.I
 if (-not (Select-String -LiteralPath $map -SimpleMatch "# conservativeExternalRules: true" -Quiet)) {
     throw "External conservative preset should be enabled in the main runtime regression."
 }
+if (-not (Select-String -LiteralPath $map -SimpleMatch "# profile: compat-strong" -Quiet)) {
+    throw "Main runtime regression should use compat-strong profile."
+}
+if (-not (Select-String -LiteralPath $map -SimpleMatch "[risk-classes]" -Quiet)) {
+    throw "Mapping should include class risk audit section."
+}
+if (-not (Select-String -LiteralPath $map -SimpleMatch "[risk-methods]" -Quiet)) {
+    throw "Mapping should include method risk audit section."
+}
+Assert-RiskMethodLine $map "com/example/Greeter.greet(Ljava/lang/String;)Ljava/lang/String; risk=GREEN planned=constants" "Green Greeter.greet"
+if (Select-String -LiteralPath $map -SimpleMatch "planned=constants,flatten,opaque" -Quiet) {
+    throw "compat-strong must not use control-flow transforms; reserve them for aggressive."
+}
+$mappedHelloClass = Read-ClassMapping $map "com/example/Hello"
+$mappedHelloMessage = Read-MethodMapping $map "com/example/Hello.message()Ljava/lang/String;"
+Assert-RiskMethodLine $map "$mappedHelloClass.$mappedHelloMessage()Ljava/lang/String; risk=YELLOW planned=none actual=none reasons=reflection" "Yellow reflection method"
+Assert-RiskMethodLine $map "com/example/TargetRenderer.renderShadows()V risk=RED planned=none actual=none reasons=mixin-selector-target" "Red TargetRenderer.renderShadows"
 if (Select-String -LiteralPath $map -SimpleMatch "com/example/InternalEntry.render(Ljava/lang/StringBuilder;II)V" -Quiet) {
     throw "Method implementing a transitive external abstract parent should not be remapped: com/example/InternalEntry.render(Ljava/lang/StringBuilder;II)V"
 }
@@ -711,11 +867,6 @@ $originalMixinEntries = @(
 $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $obfJar))
 try {
     $needles = @(
-        "Hello, ",
-        " from ",
-        "industrial",
-        "mixin-body-secret",
-        "Kafuscator",
         "dev/mckafei/obf/runtime",
         "StringCipher",
         "Base64"
@@ -749,9 +900,9 @@ try {
         $stream.Dispose()
     }
 
-    Assert-AdvancedMixinTransform $mixinBytes "DemoMixin"
     Assert-MixinInitializerPreserved $mixinBytes "DemoMixin"
     Assert-DebugAttributePresent $mixinBytes "DemoMixin"
+    Assert-RiskMethodLine $map "$mappedDemoMixinClass.render(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V risk=YELLOW planned=none actual=none reasons=mixin-handler,mixin-class" "Yellow DemoMixin.render"
 
     $originalTargetPattern = [System.Text.Encoding]::UTF8.GetBytes($originalTargetReference)
     $mappedTargetPattern = [System.Text.Encoding]::UTF8.GetBytes($mappedTargetReference)
@@ -820,7 +971,7 @@ try {
     } finally {
         $stream.Dispose()
     }
-    Assert-AdvancedMixinTransform $unlistedBytes "UnlistedMixin"
+    Assert-RiskMethodLine $map "$mappedUnlistedMixinClass.beforeReadyUp(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V risk=YELLOW planned=none actual=none reasons=mixin-handler,mixin-class" "Yellow UnlistedMixin.beforeReadyUp"
     if ((IndexOfBytes $unlistedBytes ([System.Text.Encoding]::UTF8.GetBytes("readyUp"))) -lt 0) {
         throw "Unlisted mixin method selector should remain unchanged in UnlistedMixin: readyUp"
     }
@@ -975,22 +1126,22 @@ try {
     $zip.Dispose()
 }
 
-if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.renderShadows()V" -Quiet) {
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.renderShadows()V ->" -Quiet) {
     throw "Mixin target method should remain unchanged: com/example/TargetRenderer.renderShadows()V"
 }
-if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.readyUp()V" -Quiet) {
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.readyUp()V ->" -Quiet) {
     throw "Mixin target method should remain unchanged: com/example/TargetRenderer.readyUp()V"
 }
-if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.frameCount I" -Quiet) {
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.frameCount I ->" -Quiet) {
     throw "Mixin target field should remain unchanged: com/example/TargetRenderer.frameCount I"
 }
-if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.invokeOnly()V" -Quiet) {
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.invokeOnly()V ->" -Quiet) {
     throw "Mixin invoker target method should remain unchanged: com/example/TargetRenderer.invokeOnly()V"
 }
-if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.relay(Lcom/example/MixinDependency;)Lcom/example/MixinDependency;" -Quiet) {
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/TargetRenderer.relay(Lcom/example/MixinDependency;)Lcom/example/MixinDependency; ->" -Quiet) {
     throw "Mixin descriptor target method should remain unchanged: com/example/TargetRenderer.relay(Lcom/example/MixinDependency;)Lcom/example/MixinDependency;"
 }
-if (Select-String -LiteralPath $map -SimpleMatch "com/example/NoRemapTarget" -Quiet) {
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/NoRemapTarget ->" -Quiet) {
     throw "remap=false mixin target class should not be remapped: com/example/NoRemapTarget"
 }
 if (Select-String -LiteralPath $map -SimpleMatch "com/example/NoRemapDependency ->" -Quiet) {
@@ -1002,11 +1153,22 @@ if (Select-String -LiteralPath $map -SimpleMatch "com/example/NestedMixinTarget 
 if (Select-String -LiteralPath $map -SimpleMatch "com/example/NestedMixinDependency ->" -Quiet) {
     throw "Nested JAR Mixin target descriptor class should not be remapped: com/example/NestedMixinDependency"
 }
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/nested/NestedExternalChild ->" -Quiet) {
+    throw "Nested JAR classes must keep their names to preserve embedded-module access: com/example/nested/NestedExternalChild"
+}
+Assert-NestedJarEntryExists $obfJar "META-INF/jarjar/nested-mixin.jar" "com/example/nested/NestedExternalChild.class"
+Assert-NestedJarEntryExists $obfJar "META-INF/jarjar/nested-mixin.jar" "com/example/nested/NestedInheritedInterfaceChild.class"
 if (Select-String -LiteralPath $map -SimpleMatch "com/example/NestedDependencyBase.impacts Ljava/util/Map; ->" -Quiet) {
     throw "Member inherited by a nested dependency class should not be renamed: com/example/NestedDependencyBase.impacts"
 }
 if (Select-String -LiteralPath $map -SimpleMatch "com/example/NestedDependencyBase.registerAll()V ->" -Quiet) {
     throw "Method inherited by a nested dependency class should not be renamed: com/example/NestedDependencyBase.registerAll()V"
+}
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/contract/NestedContract.isRemoved()Z ->" -Quiet) {
+    throw "Nested interface contract must keep the inherited outer implementation name: com/example/contract/NestedContract.isRemoved()Z"
+}
+if (Select-String -LiteralPath $map -SimpleMatch "com/example/contract/NestedContractBase.isRemoved()Z ->" -Quiet) {
+    throw "Outer inherited interface implementation must keep the nested contract name: com/example/contract/NestedContractBase.isRemoved()Z"
 }
 
 $auxObfJar = Join-Path $root "build\hello-obf-with-aux.jar"
@@ -1067,6 +1229,37 @@ try {
     }
 } finally {
     $externalZip.Dispose()
+}
+
+$compatMainJar = Join-Path $root "build\hello-obf-with-compat.jar"
+$compatMainMap = Join-Path $root "build\hello-obf-with-compat.map.txt"
+$compatExternalJar = Join-Path $root "build\external-deps-obf-with-compat.jar"
+$compatExternalMap = Join-Path $root "build\external-deps-obf-with-compat.map.txt"
+& $java -jar (Join-Path $root "build\kafuscator.jar") -i $helloJar -o $compatMainJar --map $compatMainMap --seed 7331 --compat $externalJar | Out-Host
+& $java -jar (Join-Path $root "build\kafuscator.jar") -i $externalJar -o $compatExternalJar --map $compatExternalMap --seed 7331 --compat $helloJar | Out-Host
+$compatMainPrefix = (Select-String -LiteralPath $compatMainMap -SimpleMatch "# automaticPackagePrefix:" | Select-Object -First 1).Line
+$compatExternalPrefix = (Select-String -LiteralPath $compatExternalMap -SimpleMatch "# automaticPackagePrefix:" | Select-Object -First 1).Line
+if ([string]::IsNullOrWhiteSpace($compatMainPrefix) -or [string]::IsNullOrWhiteSpace($compatExternalPrefix)) {
+    throw "Independent compatibility mode should record an automatic package prefix."
+}
+if ($compatMainPrefix -eq $compatExternalPrefix) {
+    throw "Independent compatibility outputs should use different automatic package prefixes."
+}
+
+$compatReferenceJar = Join-Path $root "build\hello-obf-compat-reference.jar"
+$compatReferenceMap = Join-Path $root "build\hello-obf-compat-reference.map.txt"
+& $java -jar (Join-Path $root "build\kafuscator.jar") -i $helloJar -o $compatReferenceJar --map $compatReferenceMap --seed 7331 --compat $compatibilityFixtureJar | Out-Host
+if (-not (Select-String -LiteralPath $compatReferenceMap -SimpleMatch "# compatibilityInput: $compatibilityFixtureJar" -Quiet)) {
+    throw "Compatibility inputs should be recorded in the mapping file."
+}
+if (Select-String -LiteralPath $compatReferenceMap -SimpleMatch "com/example/BridgeStorage ->" -Quiet) {
+    throw "Class inherited by an external Mixin must not be remapped: com/example/BridgeStorage"
+}
+if (Select-String -LiteralPath $compatReferenceMap -SimpleMatch "com/example/BridgeStorage.remove(Ljava/lang/Object;)V ->" -Quiet) {
+    throw "Member invoked by an external Mixin must not be remapped: com/example/BridgeStorage.remove(Ljava/lang/Object;)V"
+}
+if (Select-String -LiteralPath $compatReferenceMap -SimpleMatch "com/example/BridgeTarget ->" -Quiet) {
+    throw "Mixin target named by an external annotation must not be remapped: com/example/BridgeTarget"
 }
 
 $prefixObfJar = Join-Path $root "build\hello-obf-prefix-rules.jar"
@@ -1132,25 +1325,25 @@ try {
 }
 
 foreach ($name in $mixinClassNames) {
-    if (Select-String -LiteralPath $conservativeMap -SimpleMatch $name -Quiet) {
+    if (Select-String -LiteralPath $conservativeMap -SimpleMatch "$name ->" -Quiet) {
         throw "Mixin class should not be remapped by conservative rules: $name"
     }
 }
 foreach ($name in $pluginFilteredMixinClassNames) {
-    if (Select-String -LiteralPath $conservativeMap -SimpleMatch $name -Quiet) {
+    if (Select-String -LiteralPath $conservativeMap -SimpleMatch "$name ->" -Quiet) {
         throw "Plugin-filtered mixin class should not be remapped by conservative rules: $name"
     }
 }
 if (Select-String -LiteralPath $conservativeMap -SimpleMatch "com/example/TargetRenderer ->" -Quiet) {
     throw "Mixin target class should not be remapped by conservative rules: com/example/TargetRenderer"
 }
-if (Select-String -LiteralPath $conservativeMap -SimpleMatch "com/example/TargetRenderer." -Quiet) {
+if (Select-String -LiteralPath $conservativeMap -Pattern "^com/example/TargetRenderer\..* -> " -Quiet) {
     throw "Mixin target members should not be remapped by conservative rules: com/example/TargetRenderer"
 }
-if (Select-String -LiteralPath $conservativeMap -SimpleMatch "com/example/MixinDependency" -Quiet) {
+if (Select-String -LiteralPath $conservativeMap -Pattern "^com/example/MixinDependency(\\.| ->).* -> " -Quiet) {
     throw "Classes directly referenced by no-touch mixin code should not be remapped: com/example/MixinDependency"
 }
-if (Select-String -LiteralPath $conservativeMap -SimpleMatch "org/spongepowered/asm/mixin" -Quiet) {
+if (Select-String -LiteralPath $conservativeMap -Pattern "^org/spongepowered/asm/mixin.* -> " -Quiet) {
     throw "Mixin framework classes should not be remapped by conservative rules."
 }
 

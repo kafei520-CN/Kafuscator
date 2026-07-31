@@ -16,6 +16,7 @@ import org.objectweb.asm.Type;
 final class MappingBuilder {
     private final Map<String, ClassInfo> classes;
     private final ObfuscatorConfig config;
+    private final ProtectionSet protections;
     private final GlobMatcher keepMatcher;
     private final NameGenerator names;
     private final NameGenerator mixinNames;
@@ -36,9 +37,10 @@ final class MappingBuilder {
     private final Map<MemberKey, String> fieldMap = new LinkedHashMap<>();
     private final Map<MemberKey, String> methodMap = new LinkedHashMap<>();
 
-    private MappingBuilder(Map<String, ClassInfo> classes, ObfuscatorConfig config) {
+    private MappingBuilder(Map<String, ClassInfo> classes, ObfuscatorConfig config, ProtectionSet protections) {
         this.classes = classes;
         this.config = config;
+        this.protections = protections;
         this.keepMatcher = new GlobMatcher(config.keepPatterns());
         this.names = new NameGenerator(config.nameMode());
         this.mixinNames = new NameGenerator(NameMode.ASCII);
@@ -55,7 +57,11 @@ final class MappingBuilder {
     }
 
     static MappingPlan build(Map<String, ClassInfo> classes, ObfuscatorConfig config) {
-        MappingBuilder builder = new MappingBuilder(classes, config);
+        return build(classes, config, new ProtectionSet());
+    }
+
+    static MappingPlan build(Map<String, ClassInfo> classes, ObfuscatorConfig config, ProtectionSet protections) {
+        MappingBuilder builder = new MappingBuilder(classes, config, protections);
         builder.buildClassMap();
         builder.buildFieldMap();
         builder.buildMethodMap();
@@ -96,6 +102,9 @@ final class MappingBuilder {
         Set<String> used = new HashSet<>(classes.keySet());
         for (String oldName : classNames) {
             if (isPackageInfoClass(oldName)) {
+                if (shouldKeepClass(oldName)) {
+                    continue;
+                }
                 String packageName = packageName(oldName);
                 String targetPackage = config.renamePackages()
                         ? mapPackage(oldName, packageName, false)
@@ -198,7 +207,56 @@ final class MappingBuilder {
             }
         }
 
+        linkInheritedInterfaceImplementations(groups);
+
         return groups;
+    }
+
+    private void linkInheritedInterfaceImplementations(MethodGroups groups) {
+        for (ClassInfo implementation : classes.values()) {
+            if (implementation.isInterface()) {
+                continue;
+            }
+            for (ClassInfo iface : implementedInterfacesOf(implementation)) {
+                for (MemberInfo contract : iface.methods.values()) {
+                    if (!isVirtual(contract) || isConstructor(contract)) {
+                        continue;
+                    }
+                    MemberKey implementationMethod = findInheritedClassMethod(
+                            implementation,
+                            contract.name(),
+                            contract.desc());
+                    if (implementationMethod != null) {
+                        groups.union(
+                                new MemberKey(iface.name, contract.name(), contract.desc()),
+                                implementationMethod);
+                    }
+                }
+            }
+        }
+    }
+
+    private MemberKey findInheritedClassMethod(ClassInfo start, String name, String desc) {
+        ClassInfo current = start;
+        Set<String> seen = new HashSet<>();
+        while (current != null && seen.add(current.name)) {
+            MemberInfo method = method(current, name, desc);
+            if (method != null && isVirtual(method) && !isConstructor(method)) {
+                return new MemberKey(current.name, method.name(), method.desc());
+            }
+            current = classes.get(current.superName);
+        }
+        return null;
+    }
+
+    private List<ClassInfo> implementedInterfacesOf(ClassInfo start) {
+        List<ClassInfo> interfaces = new ArrayList<>();
+        for (ClassInfo parent : parentsOf(start)) {
+            if (parent.isInterface()) {
+                interfaces.add(parent);
+            }
+        }
+        return interfaces;
     }
 
     private boolean isRenamableVirtualGroup(List<MemberKey> group) {
@@ -236,10 +294,13 @@ final class MappingBuilder {
     }
 
     private boolean isRenamableField(ClassInfo owner, MemberInfo field) {
-        if (shouldKeepClass(owner.name)) {
+        if (shouldKeepClass(owner.name) || (owner.access & Opcodes.ACC_RECORD) != 0) {
             return false;
         }
         MemberKey key = new MemberKey(owner.name, field.name(), field.desc());
+        if (protections.protectsField(key)) {
+            return false;
+        }
         if (mixinSelectorFields.contains(key) || owner.isMixinAnnotatedField(field.name(), field.desc())) {
             return false;
         }
@@ -266,10 +327,13 @@ final class MappingBuilder {
     }
 
     private boolean isRenamableMethodDeclaration(ClassInfo owner, MemberInfo method) {
-        if (shouldKeepClass(owner.name) || isConstructor(method)) {
+        if (shouldKeepClass(owner.name) || (owner.access & Opcodes.ACC_RECORD) != 0 || isConstructor(method)) {
             return false;
         }
         MemberKey key = new MemberKey(owner.name, method.name(), method.desc());
+        if (protections.protectsMethod(key)) {
+            return false;
+        }
         if (mixinSelectorMethods.contains(key) || owner.isMixinAnnotatedMethod(method.name(), method.desc())) {
             return false;
         }
@@ -419,17 +483,24 @@ final class MappingBuilder {
                 || internalName.startsWith("javax/")
                 || internalName.startsWith("jdk/")
                 || internalName.startsWith("sun/")
+                || protections.protectsClass(internalName)
                 || mixinNoRemapClasses.contains(internalName)
                 || mixinSelectorClasses.contains(internalName)
                 || (reflectionNameKeepClasses.contains(internalName)
                 && !isCoveredByExplicitPackagePrefixRule(packageName(internalName)))
                 || isKotlinMetadataClass(internalName)
+                || isNestedJarClass(internalName)
                 || keepMatcher.matches(internalName);
     }
 
     private boolean isKotlinMetadataClass(String internalName) {
         ClassInfo info = classes.get(internalName);
         return info != null && info.kotlinMetadata;
+    }
+
+    private boolean isNestedJarClass(String internalName) {
+        ClassInfo info = classes.get(internalName);
+        return info != null && info.nestedJarClass;
     }
 
     private List<String> shuffledClassNames() {
@@ -469,6 +540,10 @@ final class MappingBuilder {
         PackagePrefixRule rule = packagePrefixRule(packageName);
         String mapped;
         if (rule != null) {
+            if (rule.keepsPrefix()) {
+                packageMap.put(packageName, packageName);
+                return packageName;
+            }
             packageMap.putIfAbsent(rule.sourcePrefix(), rule.targetPrefix());
             String suffix = packageName.equals(rule.sourcePrefix())
                     ? ""
@@ -651,6 +726,15 @@ final class MappingBuilder {
             for (String reference : info.mixinMemberReferences) {
                 addMixinMethodReference(keys, reference);
             }
+            for (String selector : info.mixinNoRemapMethodSelectors) {
+                addMixinMethodSelector(keys, info.mixinTargets, selector);
+            }
+            for (String selector : info.mixinNoRemapInvokerSelectors) {
+                addMixinMethodSelector(keys, info.mixinTargets, selector);
+            }
+            for (String reference : info.mixinNoRemapMemberReferences) {
+                addMixinMethodReference(keys, reference);
+            }
         }
         return keys;
     }
@@ -666,6 +750,12 @@ final class MappingBuilder {
                 addMixinFieldSelector(keys, info.mixinTargets, selector);
             }
             for (String reference : info.mixinMemberReferences) {
+                addMixinFieldReference(keys, reference);
+            }
+            for (String selector : info.mixinNoRemapAccessorSelectors) {
+                addMixinFieldSelector(keys, info.mixinTargets, selector);
+            }
+            for (String reference : info.mixinNoRemapMemberReferences) {
                 addMixinFieldReference(keys, reference);
             }
         }

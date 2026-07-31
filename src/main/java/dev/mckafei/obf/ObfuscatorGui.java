@@ -55,6 +55,9 @@ final class ObfuscatorGui extends JFrame {
     private final JList<String> auxiliaryJarsList = new JList<>(auxiliaryJarsModel);
     private final JTextField seedField = new JTextField("1337");
     private final JComboBox<NameMode> nameModeBox = new JComboBox<>(NameMode.values());
+    private final JComboBox<ObfuscationProfile> profileBox = new JComboBox<>(ObfuscationProfile.values());
+    private final JComboBox<ContractVerificationMode> contractVerificationBox =
+            new JComboBox<>(ContractVerificationMode.values());
     private final JCheckBox renamePackagesBox = new JCheckBox("混淆包名", true);
     private final JCheckBox renameClassesBox = new JCheckBox("混淆类名", true);
     private final JCheckBox renameMembersBox = new JCheckBox("混淆字段和方法", true);
@@ -155,6 +158,8 @@ final class ObfuscatorGui extends JFrame {
         packagePrefixRulesArea.setToolTipText("每行一条：keep com.example.api，或 com.example -> x.y.example");
         rulePresetField.setToolTipText("拖入 .txt、.rules 或 .keep 会作为自定义保护规则预设");
         nameModeBox.setSelectedItem(NameMode.MOJIBAKE);
+        profileBox.setSelectedItem(ObfuscationProfile.CUSTOM);
+        contractVerificationBox.setSelectedItem(ContractVerificationMode.REPORT);
         nameModeBox.setRenderer(new DefaultListCellRenderer() {
             @Override
             public Component getListCellRendererComponent(
@@ -171,6 +176,46 @@ final class ObfuscatorGui extends JFrame {
                         cellHasFocus);
                 if (value instanceof NameMode mode) {
                     label.setText(nameModeText(mode));
+                }
+                return label;
+            }
+        });
+        profileBox.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(
+                    JList<?> list,
+                    Object value,
+                    int index,
+                    boolean isSelected,
+                    boolean cellHasFocus) {
+                JLabel label = (JLabel) super.getListCellRendererComponent(
+                        list,
+                        value,
+                        index,
+                        isSelected,
+                        cellHasFocus);
+                if (value instanceof ObfuscationProfile profile) {
+                    label.setText(profile.cliName());
+                }
+                return label;
+            }
+        });
+        contractVerificationBox.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(
+                    JList<?> list,
+                    Object value,
+                    int index,
+                    boolean isSelected,
+                    boolean cellHasFocus) {
+                JLabel label = (JLabel) super.getListCellRendererComponent(
+                        list,
+                        value,
+                        index,
+                        isSelected,
+                        cellHasFocus);
+                if (value instanceof ContractVerificationMode mode) {
+                    label.setText(mode.cliName());
                 }
                 return label;
             }
@@ -282,7 +327,31 @@ final class ObfuscatorGui extends JFrame {
         inner = new GridBagConstraints();
         inner.gridx = 2;
         inner.gridy = 0;
+        inner.insets = new Insets(0, 0, 0, 10);
         panel.add(nameModeBox, inner);
+
+        inner = new GridBagConstraints();
+        inner.gridx = 3;
+        inner.gridy = 0;
+        inner.insets = new Insets(0, 0, 0, 6);
+        panel.add(new JLabel("Profile"), inner);
+
+        inner = new GridBagConstraints();
+        inner.gridx = 4;
+        inner.gridy = 0;
+        inner.insets = new Insets(0, 0, 0, 6);
+        panel.add(profileBox, inner);
+
+        inner = new GridBagConstraints();
+        inner.gridx = 5;
+        inner.gridy = 0;
+        inner.insets = new Insets(0, 0, 0, 6);
+        panel.add(new JLabel("Verify"), inner);
+
+        inner = new GridBagConstraints();
+        inner.gridx = 6;
+        inner.gridy = 0;
+        panel.add(contractVerificationBox, inner);
 
         c = baseConstraints(row);
         c.gridx = 1;
@@ -438,6 +507,12 @@ final class ObfuscatorGui extends JFrame {
 
     private void wireEvents() {
         runButton.addActionListener(this::runObfuscation);
+        profileBox.addActionListener(event -> {
+            ObfuscationProfile profile = (ObfuscationProfile) profileBox.getSelectedItem();
+            if (profile != null) {
+                contractVerificationBox.setSelectedItem(ContractVerificationMode.defaultFor(profile));
+            }
+        });
     }
 
     private void installFileDropHandlers(JComponent root) {
@@ -743,6 +818,8 @@ final class ObfuscatorGui extends JFrame {
         }
         logArea.append("输出：  " + config.outputJar() + "\n");
         logArea.append("映射：  " + config.mappingFile() + "\n");
+        logArea.append("Profile: " + config.profile().cliName() + "\n");
+        logArea.append("Contract verification: " + config.contractVerification().cliName() + "\n");
         logArea.append("Mixin保守规则： " + (config.conservativeMixinRules() ? "启用" : "关闭") + "\n");
         logArea.append("外部保守规则： " + (config.conservativeExternalRules() ? "启用" : "关闭") + "\n");
         if (!config.packagePrefixRules().isEmpty()) {
@@ -769,7 +846,13 @@ final class ObfuscatorGui extends JFrame {
                     logArea.append("已混淆方法：  " + result.renamedMethods() + "\n");
                     logArea.append("已加密字符串：" + result.encryptedStrings() + "\n");
                     logArea.append("已混淆整数：  " + result.obfuscatedIntegers() + "\n");
-                    logArea.append("已插入假分支：" + result.opaqueBranches() + "\n\n");
+                    logArea.append("已插入假分支：" + result.opaqueBranches() + "\n");
+                    logArea.append("Risk classes: green=" + result.greenClasses()
+                            + ", yellow=" + result.yellowClasses()
+                            + ", red=" + result.redClasses() + "\n");
+                    logArea.append("Risk methods: green=" + result.greenMethods()
+                            + ", yellow=" + result.yellowMethods()
+                            + ", red=" + result.redMethods() + "\n\n");
                     JOptionPane.showMessageDialog(
                             ObfuscatorGui.this,
                             "混淆完成。",
@@ -793,6 +876,23 @@ final class ObfuscatorGui extends JFrame {
         long seed = parseSeed(seedField.getText().trim());
         List<Path> auxiliaryInputs = readAuxiliaryJars();
         List<PackagePrefixRule> packagePrefixRules = readPackagePrefixRules();
+        ObfuscationProfile profile = (ObfuscationProfile) profileBox.getSelectedItem();
+        ContractVerificationMode contractVerification =
+                (ContractVerificationMode) contractVerificationBox.getSelectedItem();
+        boolean renameClasses = renameClassesBox.isSelected();
+        boolean renameMembers = renameMembersBox.isSelected();
+        boolean encryptStrings = encryptStringsBox.isSelected();
+        boolean stripDebug = stripDebugBox.isSelected();
+        boolean renamePackages = renamePackagesBox.isSelected();
+        NameMode nameMode = (NameMode) nameModeBox.getSelectedItem();
+        if (profile != ObfuscationProfile.CUSTOM) {
+            renameClasses = true;
+            renameMembers = true;
+            encryptStrings = true;
+            stripDebug = true;
+            renamePackages = true;
+            nameMode = NameMode.MOJIBAKE;
+        }
 
         if (!Files.isRegularFile(input)) {
             throw new IllegalArgumentException("输入 JAR 不存在：" + input);
@@ -817,13 +917,16 @@ final class ObfuscatorGui extends JFrame {
                 output,
                 mapping,
                 auxiliaryInputs,
+                List.of(),
                 seed,
-                renameClassesBox.isSelected(),
-                renameMembersBox.isSelected(),
-                encryptStringsBox.isSelected(),
-                stripDebugBox.isSelected(),
-                renamePackagesBox.isSelected(),
-                (NameMode) nameModeBox.getSelectedItem(),
+                renameClasses,
+                renameMembers,
+                encryptStrings,
+                stripDebug,
+                renamePackages,
+                nameMode,
+                profile,
+                contractVerification,
                 conservativeMixinBox.isSelected(),
                 conservativeExternalBox.isSelected(),
                 packagePrefixRules,

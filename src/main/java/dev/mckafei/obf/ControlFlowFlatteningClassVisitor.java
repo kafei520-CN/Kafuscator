@@ -14,11 +14,23 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 final class ControlFlowFlatteningClassVisitor extends ClassVisitor {
+    private final String owner;
+    private final MethodTransformPlan transformPlan;
+    private final TransformAudit audit;
     private final Random random;
     private int flattenedMethods;
 
-    ControlFlowFlatteningClassVisitor(int api, ClassVisitor delegate, Random random) {
+    ControlFlowFlatteningClassVisitor(
+            int api,
+            ClassVisitor delegate,
+            String owner,
+            MethodTransformPlan transformPlan,
+            TransformAudit audit,
+            Random random) {
         super(api, delegate);
+        this.owner = owner;
+        this.transformPlan = transformPlan;
+        this.audit = audit;
         this.random = random;
     }
 
@@ -34,7 +46,11 @@ final class ControlFlowFlatteningClassVisitor extends ClassVisitor {
             String signature,
             String[] exceptions) {
         MethodVisitor delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
-        if (delegate == null || !canConsider(access, name)) {
+        MethodTransformDecision decision = transformPlan.decision(owner, name, descriptor);
+        if (delegate == null
+                || decision == null
+                || !decision.flattenControlFlow()
+                || !canConsider(access, name)) {
             return delegate;
         }
 
@@ -44,6 +60,7 @@ final class ControlFlowFlatteningClassVisitor extends ClassVisitor {
                 if (canFlatten(this)) {
                     flatten(this, random);
                     flattenedMethods++;
+                    audit.markFlattened(owner, name, descriptor);
                 }
                 accept(delegate);
             }

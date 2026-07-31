@@ -26,11 +26,14 @@ final class CliOptions {
         boolean stripDebug = true;
         boolean renamePackages = false;
         NameMode nameMode = NameMode.MOJIBAKE;
+        ObfuscationProfile profile = ObfuscationProfile.CUSTOM;
+        ContractVerificationMode contractVerification = null;
         boolean conservativeMixinRules = false;
         boolean conservativeExternalRules = false;
         List<PackagePrefixRule> packagePrefixRules = new ArrayList<>();
         List<String> keepPatterns = new ArrayList<>();
         List<Path> auxiliaryInputJars = new ArrayList<>();
+        List<Path> compatibilityInputJars = new ArrayList<>();
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -42,11 +45,25 @@ final class CliOptions {
                 case "-i", "--input" -> input = Path.of(requireValue(args, ++i, arg));
                 case "-o", "--output" -> output = Path.of(requireValue(args, ++i, arg));
                 case "--aux" -> auxiliaryInputJars.add(Path.of(requireValue(args, ++i, arg)));
+                case "--compat" -> compatibilityInputJars.add(Path.of(requireValue(args, ++i, arg)));
                 case "--map" -> map = Path.of(requireValue(args, ++i, arg));
                 case "--seed" -> seed = parseSeed(requireValue(args, ++i, arg));
                 case "--keep" -> keepPatterns.add(requireValue(args, ++i, arg));
                 case "--keep-package-prefix" -> packagePrefixRules.add(PackagePrefixRule.keep(requireValue(args, ++i, arg)));
                 case "--redirect-package-prefix" -> packagePrefixRules.add(parsePackagePrefixRedirect(requireValue(args, ++i, arg)));
+                case "--profile" -> {
+                    profile = parseProfile(requireValue(args, ++i, arg));
+                    if (profile != ObfuscationProfile.CUSTOM) {
+                        renameClasses = true;
+                        renameMembers = true;
+                        encryptStrings = true;
+                        stripDebug = true;
+                        renamePackages = true;
+                        nameMode = NameMode.MOJIBAKE;
+                    }
+                }
+                case "--contract-verification" -> contractVerification = parseContractVerification(
+                        requireValue(args, ++i, arg));
                 case "--rename-packages" -> renamePackages = true;
                 case "--no-class-rename" -> renameClasses = false;
                 case "--no-member-rename" -> renameMembers = false;
@@ -73,6 +90,11 @@ final class CliOptions {
                 throw new UsageException("Auxiliary JAR does not exist: " + auxiliary);
             }
         }
+        for (Path compatibility : compatibilityInputJars) {
+            if (!Files.isRegularFile(compatibility)) {
+                throw new UsageException("Compatibility JAR does not exist: " + compatibility);
+            }
+        }
         if (map == null) {
             map = Main.defaultMappingPath(output);
         }
@@ -82,6 +104,7 @@ final class CliOptions {
                 output,
                 map,
                 List.copyOf(auxiliaryInputJars),
+                List.copyOf(compatibilityInputJars),
                 seed,
                 renameClasses,
                 renameMembers,
@@ -89,6 +112,8 @@ final class CliOptions {
                 stripDebug,
                 renamePackages,
                 nameMode,
+                profile,
+                contractVerification,
                 conservativeMixinRules,
                 conservativeExternalRules,
                 List.copyOf(packagePrefixRules),
@@ -111,12 +136,17 @@ final class CliOptions {
                   -i, --input <jar>              input JAR
                   -o, --output <jar>             output JAR
                   --aux <jar>                    auxiliary JAR, repeatable; shares mapping and auto package prefixes
+                  --compat <jar>                 read-only compatibility JAR, repeatable; protects external Mixin/API targets and isolates package output
                   --map <file>                   mapping file
                   --seed <long>                  fixed random seed
                   --keep <glob>                  keep class/package glob, repeatable
                   --keep-package-prefix <pkg>    keep a package prefix when package renaming is enabled
                   --redirect-package-prefix <a=b> redirect a package prefix when package renaming is enabled
-                  --rename-packages              rename packages too; automatically enabled when --aux is used
+                  --profile <custom|compat-strong|aggressive>
+                                                choose a risk-gated obfuscation profile
+                  --contract-verification <off|report|enforce>
+                                                validate runtime linkage contracts before output
+                  --rename-packages              rename packages too; automatically enabled when --aux or --compat is used
                   --no-class-rename              disable class renaming
                   --no-member-rename             disable field/method renaming
                   --no-string-encryption         disable string encryption
@@ -143,6 +173,22 @@ final class CliOptions {
             return Long.parseLong(value);
         } catch (NumberFormatException ex) {
             throw new UsageException("Invalid --seed value: " + value);
+        }
+    }
+
+    private static ObfuscationProfile parseProfile(String value) {
+        try {
+            return ObfuscationProfile.parse(value);
+        } catch (IllegalArgumentException ex) {
+            throw new UsageException(ex.getMessage());
+        }
+    }
+
+    private static ContractVerificationMode parseContractVerification(String value) {
+        try {
+            return ContractVerificationMode.parse(value);
+        } catch (IllegalArgumentException ex) {
+            throw new UsageException(ex.getMessage());
         }
     }
 

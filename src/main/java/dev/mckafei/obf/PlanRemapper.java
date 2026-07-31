@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.commons.Remapper;
 
 final class PlanRemapper extends Remapper {
@@ -50,6 +51,18 @@ final class PlanRemapper extends Remapper {
     @Override
     public String mapInvokeDynamicMethodName(String name, String descriptor) {
         return plan.mapInvokeDynamicMethodName(name, descriptor);
+    }
+
+    String mapInvokeDynamicMethodName(
+            String name,
+            String descriptor,
+            Handle bootstrapMethodHandle,
+            Object... bootstrapMethodArguments) {
+        return plan.mapInvokeDynamicMethodName(
+                name,
+                descriptor,
+                bootstrapMethodHandle,
+                bootstrapMethodArguments);
     }
 
     String mapAnnotationString(String value) {

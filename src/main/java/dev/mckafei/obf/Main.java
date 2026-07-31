@@ -34,6 +34,8 @@ public final class Main {
             }
             System.out.println("输出：  " + config.outputJar());
             System.out.println("映射：  " + config.mappingFile());
+            System.out.println("Profile: " + config.profile().cliName());
+            System.out.println("Contract verification: " + config.contractVerification().cliName());
             System.out.println("外部保守规则：" + (config.conservativeExternalRules() ? "启用" : "关闭"));
             for (PackagePrefixRule rule : config.packagePrefixRules()) {
                 System.out.println("包名前缀：" + rule.sourcePrefix() + " -> " + rule.targetPrefix());
@@ -44,6 +46,12 @@ public final class Main {
             System.out.println("已加密字符串：" + result.encryptedStrings());
             System.out.println("已混淆整数：  " + result.obfuscatedIntegers());
             System.out.println("已插入假分支：" + result.opaqueBranches());
+            System.out.println("Risk classes: green=" + result.greenClasses()
+                    + ", yellow=" + result.yellowClasses()
+                    + ", red=" + result.redClasses());
+            System.out.println("Risk methods: green=" + result.greenMethods()
+                    + ", yellow=" + result.yellowMethods()
+                    + ", red=" + result.redMethods());
         } catch (UsageException ex) {
             System.err.println(ex.getMessage());
             System.err.println();

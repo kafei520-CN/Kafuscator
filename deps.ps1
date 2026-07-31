@@ -9,7 +9,8 @@ $base = "https://repo.maven.apache.org/maven2/org/ow2/asm"
 $artifacts = @(
     "asm",
     "asm-commons",
-    "asm-tree"
+    "asm-tree",
+    "asm-analysis"
 )
 
 foreach ($artifact in $artifacts) {
@@ -24,4 +25,3 @@ foreach ($artifact in $artifacts) {
 }
 
 Write-Host "Dependencies are ready in $lib"
-

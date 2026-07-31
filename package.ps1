@@ -7,6 +7,8 @@ $packageInput = Join-Path $root "build\package-input"
 $appImage = Join-Path $distRoot $appName
 $zipPath = Join-Path $distRoot "$appName-windows-x64.zip"
 $buildInfoPath = Join-Path $root "src\main\java\dev\mckafei\obf\BuildInfo.java"
+$userGuidePath = Join-Path $root "docs\USER_GUIDE.md"
+$licensePath = Join-Path $root "LICENSE"
 
 function Get-BuildInfoString($content, $name) {
     $pattern = 'static\s+final\s+String\s+' + [regex]::Escape($name) + '\s*=\s*"([^"]+)"'
@@ -50,6 +52,13 @@ function Write-Utf8File($path, $content) {
 
 & (Join-Path $root "build.ps1")
 
+if (-not (Test-Path -LiteralPath $userGuidePath -PathType Leaf)) {
+    throw "User guide does not exist: $userGuidePath"
+}
+if (-not (Test-Path -LiteralPath $licensePath -PathType Leaf)) {
+    throw "License does not exist: $licensePath"
+}
+
 $jpackage = Resolve-JdkTool "jpackage"
 New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 
@@ -92,31 +101,8 @@ $launcherContent = @(
 ) -join [System.Environment]::NewLine
 Write-Utf8File $launcher $launcherContent
 
-$readme = Join-Path $appImage "README.txt"
-$readmeContent = @(
-    "Kafuscator Obfuscator $appVersion",
-    "",
-    "How to open:",
-    "1. Double-click Kafuscator.exe.",
-    "2. Or double-click Open-Kafuscator.bat.",
-    "",
-    "Basic flow:",
-    "1. Select the input JAR.",
-    "2. Select the output JAR.",
-    "3. Confirm the mapping file path.",
-    "4. Keep the default options and click Start.",
-    "5. You can also drag a JAR or mapping file into the window or onto the launcher.",
-    "",
-    "Command line:",
-    "Kafuscator.exe -i input.jar -o output.jar --map output.map.txt --seed 1337 --rename-packages",
-    "",
-    "Notes:",
-    "- Keep the mapping file private.",
-    "- Fixed seeds are useful for reproducing builds.",
-    "- Use a different seed for each public release.",
-    "- This app image includes a Java runtime."
-) -join [System.Environment]::NewLine
-Write-Utf8File $readme $readmeContent
+Copy-Item -LiteralPath $userGuidePath -Destination (Join-Path $appImage "README.md") -Force
+Copy-Item -LiteralPath $licensePath -Destination (Join-Path $appImage "LICENSE") -Force
 
 Compress-Archive -LiteralPath $appImage -DestinationPath $zipPath -Force
 
